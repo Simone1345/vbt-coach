@@ -164,8 +164,8 @@ const Q = new URLSearchParams(location.search);
 const LOCAL = Q.has('local');
 const MP_VER = '1.2.3';
 const MP = LOCAL ? './mp123' : `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VER}`;
-const MODEL = LOCAL ? './mp123/pose_landmarker_full.task'
-  : 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+const MODEL = v => LOCAL ? './mp123/pose_landmarker_full.task'
+  : `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${v}/float16/1/pose_landmarker_${v}.task`;
 
 const $ = id => document.getElementById(id);
 const store = { get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d } catch { return d } },
@@ -328,8 +328,15 @@ class Disc {
     const C = this.find(Math.max(4, Math.round(R * .88)), Math.round(R * 1.12) + 1, roi, wide ? 6 : 4)
       .filter(c => c.sc > (wide ? .4 : .28) && Math.abs(this.inner(c) - this.ref) < 40);
     const cost = c => (wide ? 0 : Math.hypot(c.x - ex, c.y - ey) / R) - 2 * c.sc;
-    const c = C.sort((a, b) => cost(a) - cost(b))[0];
-    if (!c) { this.lost++; this.ok = this.lost < 20; return null; }
+    const cBest = C.sort((a, b) => cost(a) - cost(b))[0];
+    let c2 = cBest;
+    if (!c2 && !wide && this.tpl) {                  // bordi sfocati dal movimento: segui l'aspetto del disco
+      const m = this.tsearch(ex, ey, R * .3 + 4, R * .5 + Math.abs(this.vy * dt) + 6);
+      if (m.sc > .55) c2 = { x: m.x, y: m.y, r: this.rs, sc: 0, tpl: true };
+    }
+    if (!c2) { this.lost++; this.ok = this.lost < 20; return null; }
+    if (!c2.tpl && c2.sc > .45) this.mkTpl(c2.x, c2.y, .25);
+    const c = c2;
     const nvx = (c.x - this.xs) / dt, nvy = (c.y - this.ys) / dt;
     this.vx = this.lost ? 0 : .5 * this.vx + .5 * nvx; this.vy = this.lost ? 0 : .5 * this.vy + .5 * nvy;
     this.xs = c.x; this.ys = c.y; this.sc = c.sc; this.lost = 0; this.ok = true; this.n++;
@@ -341,8 +348,30 @@ class Disc {
       const x = Math.round(c.x + rr * Math.cos(a)), y = Math.round(c.y + rr * Math.sin(a)); if (x >= 0 && y >= 0 && x < this.w && y < this.h) { m += this.g[y * this.w + x]; n++; } }
     return n ? m / n : 0;
   }
+  mkTpl(x, y, blend) {                // modello d'aspetto: disco pieno a punti alterni
+    const rr = Math.round(this.rs * .8);
+    if (!this.off || this.offR !== rr || this.offW !== this.w) { const o = []; for (let j = -rr; j <= rr; j += 2) for (let i = -rr; i <= rr; i += 2) if (i * i + j * j <= rr * rr) o.push([i, j]);
+      this.off = o; this.offR = rr; this.offW = this.w; this.tpl = null; }
+    const v = this.sample(Math.round(x), Math.round(y)); if (!v) return;
+    if (!this.tpl || !blend) this.tpl = v; else { for (let k = 0; k < v.length; k++) this.tpl[k] = (1 - blend) * this.tpl[k] + blend * v[k]; this.norm(this.tpl); }
+  }
+  sample(x, y) {
+    const rr = this.offR; if (x - rr < 0 || y - rr < 0 || x + rr >= this.w || y + rr >= this.h) return null;
+    const v = new Float32Array(this.off.length); for (let k = 0; k < v.length; k++) v[k] = this.g[(y + this.off[k][1]) * this.w + x + this.off[k][0]];
+    return this.norm(v);
+  }
+  norm(v) { let m = 0; for (const a of v) m += a; m /= v.length; let q = 0; for (let k = 0; k < v.length; k++) { v[k] -= m; q += v[k] * v[k]; } q = Math.sqrt(q) || 1; for (let k = 0; k < v.length; k++) v[k] /= q; return v; }
+  tsearch(ex, ey, px, py) {
+    let best = { sc: -2, x: ex, y: ey }; const T = this.tpl, O = this.off, rr = this.offR, w = this.w, g = this.g;
+    for (let y = Math.round(ey - py); y <= Math.round(ey + py); y++) for (let x = Math.round(ex - px); x <= Math.round(ex + px); x++) {
+      if (x - rr < 0 || y - rr < 0 || x + rr >= w || y + rr >= this.h) continue;
+      let sm = 0, sq = 0, cr = 0; for (let k = 0; k < O.length; k++) { const p = g[(y + O[k][1]) * w + x + O[k][0]]; sm += p; sq += p * p; cr += p * T[k]; }
+      const vv = sq - sm * sm / O.length, z = vv > 1e-3 ? cr / Math.sqrt(vv) : 0; if (z > best.sc) best = { sc: z, x, y };
+    }
+    return best;
+  }
   lock(c) {
-    this.ref = this.inner(c); this.state = 'lock'; this.xs = c.x; this.ys = c.y; this.rs = c.r; this.vx = this.vy = 0; this.lost = 0; this.ok = true; this.n = 0; this.sc = c.sc;
+    this.ref = this.inner(c); this.rs = c.r; this.off = null; this.mkTpl(c.x, c.y, 0); this.state = 'lock'; this.xs = c.x; this.ys = c.y; this.rs = c.r; this.vx = this.vy = 0; this.lost = 0; this.ok = true; this.n = 0; this.sc = c.sc;
     this.r = c.r / this.s; this.hyp = []; this.cands = []; this.onLock && this.onLock();
     return { x: c.x / this.s, y: c.y / this.s };
   }
@@ -363,13 +392,16 @@ function resetSet() {
 function msg(t, cls) { const m = $('msg'); m.textContent = t; m.className = cls || ''; }
 function setRep() { $('repN').innerHTML = `${S.reps.length}<small>/${C.reps}</small>`; $('setL').textContent = mode === 'cam' ? `serie ${W.set} di ${C.sets}` : 'ripetizioni'; }
 
-async function loadModel() {
-  if (landmarker || Q.has('nopose')) return;
+const LM = {};
+async function loadModel(v) {                       // live: 'full' (veloce) · video registrati: 'heavy' (più preciso)
+  if (Q.has('nopose')) return;
+  if (LM[v]) { landmarker = LM[v]; return; }
   const { FilesetResolver, PoseLandmarker } = await import(`${MP}/vision_bundle.mjs`);
   const fs = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
-  const mk = d => PoseLandmarker.createFromOptions(fs, { baseOptions: { modelAssetPath: MODEL, delegate: d },
+  const mk = d => PoseLandmarker.createFromOptions(fs, { baseOptions: { modelAssetPath: MODEL(v), delegate: d },
     runningMode: 'VIDEO', numPoses: 2, minPoseDetectionConfidence: .4, minPosePresenceConfidence: .4, minTrackingConfidence: .4 });
   try { landmarker = await mk('GPU'); } catch { landmarker = await mk('CPU'); }
+  LM[v] = landmarker;
 }
 
 async function start(m, file) {
@@ -377,7 +409,7 @@ async function start(m, file) {
   if ('speechSynthesis' in window) { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(' ')); }
   $('home').classList.add('hidden'); $('sess').classList.remove('hidden');
   msg('Caricamento del modello…');
-  try { await loadModel(); } catch (e) { msg('Il modello non si carica: controlla la connessione. Conteggio e velocità funzionano lo stesso.', 'bad'); }
+  try { await loadModel(m === 'file' ? 'heavy' : 'full'); } catch (e) { msg('Il modello non si carica: controlla la connessione. Conteggio e velocità funzionano lo stesso.', 'bad'); }
   try {
     if (m === 'cam') {
       const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: LOCAL ? true : { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
@@ -388,7 +420,7 @@ async function start(m, file) {
       await new Promise(r => vid.onloadeddata = r); vid.pause(); vid.currentTime = +(Q.get('t0') || 0); await new Promise(r => { vid.onseeked = r; setTimeout(r, 1500); });
     }
   } catch (e) { msg('Fotocamera non disponibile: serve il permesso e una pagina https.', 'bad'); return; }
-  plate.reset(); W = { set: 1, done: [] }; resetSet(); running = true; fit(); loop();
+  loop.a = null; plate.reset(); W = { set: 1, done: [] }; resetSet(); running = true; fit(); loop();
   if (m === 'file') vid.play();
 }
 function stop() {
@@ -420,7 +452,18 @@ plate.onLock = () => {
 /* ---------- loop ---------- */
 function loop() {
   if (!running) return;
-  const cb = (now, meta) => { if (!running) return; frame(meta ? meta.mediaTime : vid.currentTime); loop(); };
+  const cb = (now, meta) => {
+    if (!running) return;
+    if (mode === 'file' && meta && !Q.get('rate')) {     // video registrato: rallenta finché ogni fotogramma viene analizzato
+      const A = loop.a ||= { pf: meta.presentedFrames, n: 0, t: now };
+      A.n++;
+      if (now - A.t > 700) { const shown = meta.presentedFrames - A.pf, miss = shown > 0 ? 1 - A.n / shown : 0;
+        if (miss > .08) vid.playbackRate = Math.max(.1, vid.playbackRate * (1 - miss) * .95);
+        else if (vid.playbackRate < 1) vid.playbackRate = Math.min(1, vid.playbackRate * 1.1);
+        A.pf = meta.presentedFrames; A.n = 0; A.t = now; }
+    }
+    frame(meta ? meta.mediaTime : vid.currentTime); loop();
+  };
   if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(cb); else requestAnimationFrame(() => cb());
 }
 let lastTs = -1, poseMs = 0;
@@ -429,7 +472,7 @@ function frame(t) {
   if (MAP.s === 1 && ov.clientWidth) fit();
   let pose = null;
   S.fc = (S.fc || 0) + 1;
-  const every = poseMs > 45 ? 3 : poseMs > 25 ? 2 : 1;          // telefono lento: lo scheletro meno spesso, il disco sempre
+  const every = poseMs > 120 ? 8 : poseMs > 45 ? 3 : poseMs > 25 ? 2 : 1;          // telefono lento: lo scheletro meno spesso, il disco sempre
   if (landmarker && S.fc % every === 0) {
     const ts = Math.max(lastTs + 1, Math.round(performance.now()));
     lastTs = ts; const t0 = performance.now();
@@ -485,7 +528,18 @@ function kin(t, bar, pose) {
   S.v = v; $('velN').innerHTML = `${Math.abs(v).toFixed(2)}<small> m/s</small>`;
   $('velN').style.color = v > .1 ? 'var(--lime)' : v < -.1 ? 'var(--cyan)' : 'var(--ink)';
   S.path.push({ x: bar.x, y: bar.y, v }); if (S.path.length > 240) S.path.shift();
-  const fa = pose && pose.vis > .4 ? femurAng(pose) : null;
+  let fa = null;
+  if (pose && pose.hip.v > .6 && pose.knee.v > .6 && pose.ankle.v > .5) {
+    const Lf = Math.hypot(pose.hip.x - pose.knee.x, pose.hip.y - pose.knee.y), Ls = Math.hypot(pose.knee.x - pose.ankle.x, pose.knee.y - pose.ankle.y);
+    if (S.st === 'top' && Math.abs(S.v || 0) < .08) { (S.cal ||= []).push([Lf, Ls]); if (S.cal.length > 60) S.cal.shift(); }
+    if (S.cal && S.cal.length >= 10) {                  // lunghezze di coscia e tibia viste in piedi: in buca devono tornare
+      const med = i => S.cal.map(o => o[i]).sort((a, b) => a - b)[S.cal.length >> 1];
+      const okLen = Ls > .75 * med(1) && Ls < 1.35 * med(1) && Lf > .65 * med(0);   // anca "caduta" sul ginocchio = stima sbagliata
+      if (okLen) fa = femurAng(pose);
+      if (Q.has('dbg')) (S.dbg ||= []).push([+t.toFixed(2), Math.round(Lf), Math.round(Ls), Math.round(med(0)), Math.round(med(1)), Math.round(femurAng(pose)), +pose.hip.v.toFixed(2), +pose.knee.v.toFixed(2), S.st]);
+    }
+  }
+  S.fa = fa;
   if (fa != null) { (S.fh ||= []).push([t, fa]); if (S.fh.length > 120) S.fh.shift(); }
 
   if (S.st === 'top') {
@@ -511,7 +565,8 @@ function repDone(t, h) {
   const romAll = S.top - c.min, prev = S.reps.map(r => r.rom).sort((a, b) => a - b), med = prev.length ? prev[prev.length >> 1] : null;
   if (romAll < .2 || (med && romAll < .6 * med) || mcv < .06 || dur > 8) { S.st = 'top'; S.still = 0; S.cur = null; return; }   // movimento che non è una ripetizione
   const near = (S.fh || []).filter(([ft]) => Math.abs(ft - c.tb) < .25).map(o => o[1]);
-  if (near.length) c.femur = Math.min(...near);
+  c.femur = near.length >= 2 ? Math.min(...near) : null;          // profondità solo se misurata bene
+  if (c.femur != null && c.femur > 55 && romAll > .35) c.femur = null;   // bilanciere sceso tanto ma coscia quasi verticale: impossibile, scarta
   const rep = { n: S.reps.length + 1, mcv, peak: Math.max(c.peak, mcv), ecc: c.tb - c.t0, con: dur, rom: S.top - c.min, femur: c.femur, knee: c.knee };
   S.best = Math.max(S.best, mcv); rep.vl = (1 - mcv / S.best) * 100;
   rep.depthOk = C.depth > 90 || rep.femur == null ? null : rep.femur <= C.depth;
@@ -585,9 +640,9 @@ function draw(pose, bar) {
     g2.strokeStyle = '#c6f432'; g2.lineWidth = 5; g2.beginPath(); P.forEach((p, i) => i ? g2.lineTo(...p) : g2.moveTo(...p)); g2.stroke();
     if (bar) { g2.strokeStyle = 'rgba(255,255,255,.85)'; g2.lineWidth = 3; g2.beginPath(); g2.moveTo(...P[2]); g2.lineTo(...toS(bar.x, bar.y)); g2.stroke(); }
     for (const p of P) { g2.fillStyle = '#0e1116'; g2.strokeStyle = '#fff'; g2.lineWidth = 2.5; g2.beginPath(); g2.arc(p[0], p[1], 6, 0, 7); g2.fill(); g2.stroke(); }
-    const fa = femurAng(pose), lbl = `${fa > 0 ? '+' : ''}${fa.toFixed(0)}°`;
+    const fa = S.fa ?? null, lbl = fa == null ? 'coscia ?' : `${fa > 0 ? '+' : ''}${fa.toFixed(0)}°`;
     g2.font = '700 15px "DM Sans",sans-serif'; const tw = g2.measureText(lbl).width;
-    g2.fillStyle = fa <= C.depth || C.depth > 90 ? '#c6f432' : '#ffffff'; g2.beginPath(); g2.roundRect(P[2][0] + 12, P[2][1] - 14, tw + 14, 26, 7); g2.fill();
+    g2.fillStyle = fa == null ? '#8a94a3' : fa <= C.depth || C.depth > 90 ? '#c6f432' : '#ffffff'; g2.beginPath(); g2.roundRect(P[2][0] + 12, P[2][1] - 14, tw + 14, 26, 7); g2.fill();
     g2.fillStyle = '#0e1116'; g2.fillText(lbl, P[2][0] + 19, P[2][1] + 4);
   }
   if (S.stage === 'live') {
