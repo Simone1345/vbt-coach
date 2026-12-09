@@ -40,20 +40,31 @@ label.f{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mu
 label.f input,label.f select{min-height:46px;border-radius:10px;border:1px solid var(--line);background:#0f1318;padding:0 12px;font-size:16px}
 .row{display:flex;gap:10px}
 .small{font-size:13px;color:var(--mut)}
+.tabs{display:flex;gap:6px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:18px}
+.tabs button{flex:1;min-height:44px;border:0;border-radius:9px;background:none;color:var(--mut);font-weight:700}
+.tabs button.on{background:#262e39;color:var(--ink)}
 #hist .h{display:flex;justify-content:space-between;border-top:1px solid var(--line);padding:8px 0;font-size:14px}
 </style>
 </head>
 <body>
 
 <section id="home">
-  <p class="small">Prototipo · velocità del bilanciere</p>
-  <h1>Scheda di oggi</h1>
-  <p class="sub">Scheda di esempio: nella versione completa arriva da Coach Plus.</p>
-  <div id="list"></div>
+  <div class="tabs"><button id="tabLive" class="on">Allenamento live</button><button id="tabVid">Analisi video</button></div>
+  <div id="pLive">
+    <h1>Scheda di oggi</h1>
+    <p class="sub">Scheda di esempio: nella versione completa arriva da Coach Plus.</p>
+    <div id="list"></div>
+  </div>
+  <div id="pVid" class="hidden">
+    <h1>Analisi video</h1>
+    <p class="sub">Carica un video già registrato (tuo o di un cliente): stesso conteggio, velocità e profondità.</p>
+  </div>
 
   <div class="ex on" id="cfg">
     <div class="grid">
-      <label class="f">Ripetizioni<input id="inReps" type="number" inputmode="numeric" min="1" max="20" value="5"></label>
+      <label class="f lv">Serie<input id="inSets" type="number" inputmode="numeric" min="1" max="10" value="4"></label>
+      <label class="f">Ripetizioni<input id="inReps" type="number" inputmode="numeric" min="1" max="20" value="4"></label>
+      <label class="f lv">Recupero<select id="inRest"><option value="90">1:30</option><option value="120">2:00</option><option value="180" selected>3:00</option><option value="240">4:00</option><option value="300">5:00</option></select></label>
       <label class="f">RPE obiettivo<select id="inRpe"><option>6</option><option>7</option><option selected>8</option><option>9</option><option>10</option></select></label>
       <label class="f">Carico (kg)<input id="inLoad" type="number" inputmode="decimal" step="0.5" value="60"></label>
       <label class="f">Diametro disco<select id="inDisc"><option value="0.45" selected>45 cm (standard)</option><option value="0.40">40 cm</option><option value="0.35">35 cm</option><option value="0.30">30 cm</option><option value="0.25">25 cm</option></select></label>
@@ -61,8 +72,8 @@ label.f input,label.f select{min-height:46px;border-radius:10px;border:1px solid
       <label class="f">Stop calo velocità<select id="inVl"><option value="15">15%</option><option value="20" selected>20%</option><option value="25">25%</option><option value="30">30%</option></select></label>
     </div>
     <div class="row">
-      <button class="btn" id="goCam">Inizia serie</button>
-      <button class="btn sec" id="goFile">Analizza video</button>
+      <button class="btn" id="goCam">Inizia allenamento</button>
+      <button class="btn hidden" id="goFile">Scegli il video</button>
     </div>
     <input type="file" id="file" accept="video/*" class="hidden">
     <p class="small" style="margin:12px 0 0">Telefono fermo, di lato all'atleta, a 2–3 m. Disco e piedi devono restare sempre nell'inquadratura.</p>
@@ -90,6 +101,8 @@ label.f input,label.f select{min-height:46px;border-radius:10px;border:1px solid
 #msg{background:rgba(14,17,22,.86);border-radius:14px;padding:12px 14px;font-weight:600;font-size:16px}
 #msg.ok{background:var(--lime);color:#0e1116}#msg.bad{background:var(--red);color:#0e1116}
 .foot .row .btn{min-height:48px}
+#rest{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(14,17,22,.82);text-align:center;padding:24px}
+#restT{font-size:120px;line-height:1;color:var(--lime)}
 #xBtn{position:absolute;right:14px;top:calc(env(safe-area-inset-top) + 92px);display:none}
 
 /* ---------- riepilogo ---------- */
@@ -114,10 +127,11 @@ label.f input,label.f select{min-height:46px;border-radius:10px;border:1px solid
   <video id="vid" playsinline muted></video>
   <canvas id="ov"></canvas>
   <div class="hud">
-    <div class="box"><div class="l">ripetizioni</div><div id="repN">0<small>/5</small></div></div>
+    <div class="box"><div class="l" id="setL">ripetizioni</div><div id="repN">0<small>/5</small></div></div>
     <div class="box"><div class="l" style="text-align:right">velocità</div><div id="velN">0.00<small> m/s</small></div></div>
   </div>
   <div id="chips"></div>
+  <div id="rest" class="hidden"><div class="small">Recupero</div><div id="restT" class="anton">3:00</div><div id="restN" class="small"></div><button class="btn" id="bSkip" style="max-width:260px;margin:18px auto 0">Salta recupero</button></div>
   <div class="foot">
     <div id="msg">Caricamento del modello…</div>
     <div class="row">
@@ -159,17 +173,17 @@ const store = { get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? 
 
 /* ---------- scheda (esempio) ---------- */
 const PLAN = [
-  { name: 'Back squat', pres: '4 × 5 @ RPE 8', note: 'Recupero 3 min', on: true },
+  { name: 'Back squat', pres: '4 × 4 @ RPE 8', note: 'Recupero 3 min', on: true },
   { name: 'Panca piana', pres: '4 × 6 @ RPE 8', note: 'In arrivo: per ora solo squat', on: false },
   { name: 'Stacco rumeno', pres: '3 × 8 @ RPE 7', note: 'In arrivo', on: false },
 ];
 $('list').innerHTML = PLAN.map(e => `<div class="ex ${e.on ? 'on' : 'off'}"><div class="top"><span class="name">${e.name}</span><span class="pres">${e.pres}</span></div><div class="note">${e.note}</div></div>`).join('');
 const saved = store.get('vbt.cfg', null);
-if (saved) for (const k of ['inReps', 'inRpe', 'inLoad', 'inDisc', 'inDepth', 'inVl']) if (saved[k] != null) $(k).value = saved[k];
+if (saved) for (const k of ['inSets', 'inRest', 'inReps', 'inRpe', 'inLoad', 'inDisc', 'inDepth', 'inVl']) if (saved[k] != null) $(k).value = saved[k];
 const cfg = () => {
-  const c = { inReps: $('inReps').value, inRpe: $('inRpe').value, inLoad: $('inLoad').value, inDisc: $('inDisc').value, inDepth: $('inDepth').value, inVl: $('inVl').value };
+  const c = { inSets: $('inSets').value, inRest: $('inRest').value, inReps: $('inReps').value, inRpe: $('inRpe').value, inLoad: $('inLoad').value, inDisc: $('inDisc').value, inDepth: $('inDepth').value, inVl: $('inVl').value };
   store.set('vbt.cfg', c);
-  return { reps: +c.inReps || 5, rpe: +c.inRpe, load: +c.inLoad || 0, disc: +c.inDisc, depth: +c.inDepth, vl: +c.inVl };
+  return { sets: +c.inSets || 1, rest: +c.inRest || 180, reps: +c.inReps || 5, rpe: +c.inRpe, load: +c.inLoad || 0, disc: +c.inDisc, depth: +c.inDepth, vl: +c.inVl };
 };
 function renderHist() {
   const h = store.get('vbt.hist', []);
@@ -209,7 +223,7 @@ class Plate {
     const rr = this.half = Math.max(6, Math.round(r * this.s * .88)), off = [];
     for (let j = -rr; j <= rr; j++) for (let i = -rr; i <= rr; i++) if (i * i + j * j <= rr * rr) off.push(j * this.w + i);
     this.off = Int32Array.from(off); this.tpl = new Float32Array(off.length);
-    this.pending = this.grab(this.gray(v), this.tpl) < 2; this.ok = true; this.score = 1;
+    this.pending = this.grab(this.gray(v), this.tpl) < 2; this.tpl0 = this.tpl.slice(); this.ok = true; this.score = 1;
   }
   grab(g, out) {
     const c = Math.round(this.py) * this.w + Math.round(this.px), O = this.off; let m = 0;
@@ -217,6 +231,13 @@ class Plate {
     m /= O.length; let s = 0; for (let k = 0; k < out.length; k++) { out[k] -= m; s += out[k] * out[k]; }
     const sd = Math.sqrt(s); s = sd || 1; for (let k = 0; k < out.length; k++) out[k] /= s;
     return sd / Math.sqrt(O.length);
+  }
+  reacquire(g) {                                     // ricerca su tutto il fotogramma con il modello iniziale
+    const keep = this.tpl; this.tpl = this.tpl0; let best = -2, bx = 0, by = 0;
+    for (let y = this.half; y < this.h - this.half; y += 2) for (let x = this.half; x < this.w - this.half; x += 2) {
+      const z = this.zncc(g, x, y); if (z > best) { best = z; bx = x; by = y; } }
+    this.tpl = keep;
+    if (best > .6) { this.px = bx; this.py = by; this.vx = this.vy = 0; this.tpl = this.tpl0.slice(); this.lost = this.lost > 8 ? 4 : this.lost; }
   }
   zncc(g, cx, cy) {
     const rr = this.half; if (cx - rr < 0 || cy - rr < 0 || cx + rr >= this.w || cy + rr >= this.h) return -2;
@@ -226,7 +247,7 @@ class Plate {
   }
   track(v, dt) {
     const g = this.gray(v), T = this.tpl;
-    if (this.pending) { this.pending = this.grab(g, T) < 2; return this.pending ? null : { x: this.px / this.s, y: this.py / this.s }; }
+    if (this.pending) { this.pending = this.grab(g, T) < 2; this.tpl0 = T.slice(); return this.pending ? null : { x: this.px / this.s, y: this.py / this.s }; }
     dt = Math.min(.5, Math.max(.01, dt || .033));
     const ex = Math.round(this.px + this.vx * dt), ey = Math.round(this.py + this.vy * dt);
     const R = Math.min(48, Math.max(5, Math.ceil(2.2 * dt * this.pxm * this.s) + 3 + this.lost * 4)), st = R > 14 ? 2 : 1;
@@ -237,7 +258,7 @@ class Plate {
       for (let dj = cj - 1; dj <= cj + 1; dj++) for (let di = ci - 1; di <= ci + 1; di++) {
         const z = this.zncc(g, ex + di, ey + dj); if (z > best) { best = z; bi = di; bj = dj; } } }
     this.score = best; if ((this.log ||= []).length > 400) this.log.shift(); this.log.push([+dt.toFixed(3), +best.toFixed(2), R, Math.round(this.px / this.s), Math.round(this.py / this.s)]);
-    if (best < .35) { this.lost++; this.lostT += dt; this.ok = this.lostT < .6; return null; }
+    if (best < .35) { this.lost++; this.lostT += dt; this.ok = this.lostT < .6; if (this.lost % 8 === 0) this.reacquire(g); return null; }
     const at = (i, j) => this.zncc(g, ex + i, ey + j);
     const sub = (a, b, c) => { const d = a - 2 * b + c; return d < 0 && a > -2 && c > -2 ? Math.max(-.5, Math.min(.5, .5 * (a - c) / d)) : 0; };
     const fx = sub(at(bi - 1, bj), best, at(bi + 1, bj)), fy = sub(at(bi, bj - 1), best, at(bi, bj + 1));
@@ -254,13 +275,14 @@ class Plate {
 const vid = $('vid'), ov = $('ov'), g2 = ov.getContext('2d');
 let landmarker = null, plate = new Plate(), C = null, mode = 'cam', running = false;
 let S; // stato serie
+let W = { set: 1, done: [] }; // stato allenamento
 function resetSet() {
   S = { stage: 'plate1', tap1: null, pxm: 0, hist: [], path: [], top: null, st: 'top', still: 0,
         cur: null, reps: [], best: 0, lastPose: null, femur: null, done: false, hint: '' };
   $('chips').innerHTML = ''; setRep(); msg('Tocca il centro del disco (il mozzo del bilanciere)');
 }
 function msg(t, cls) { const m = $('msg'); m.textContent = t; m.className = cls || ''; }
-function setRep() { $('repN').innerHTML = `${S.reps.length}<small>/${C.reps}</small>`; }
+function setRep() { $('repN').innerHTML = `${S.reps.length}<small>/${C.reps}</small>`; $('setL').textContent = mode === 'cam' ? `serie ${W.set} di ${C.sets}` : 'ripetizioni'; }
 
 async function loadModel() {
   if (landmarker) return;
@@ -279,7 +301,7 @@ async function start(m, file) {
   try { await loadModel(); } catch (e) { msg('Il modello non si carica: controlla la connessione. Conteggio e velocità funzionano lo stesso.', 'bad'); }
   try {
     if (m === 'cam') {
-      const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+      const st = await navigator.mediaDevices.getUserMedia({ audio: false, video: LOCAL ? true : { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
       vid.srcObject = st; await vid.play();
       try { window._wl = await navigator.wakeLock?.request('screen'); } catch {}
     } else {
@@ -287,7 +309,7 @@ async function start(m, file) {
       await new Promise(r => vid.onloadeddata = r); vid.pause(); vid.currentTime = +(Q.get('t0') || 0); await new Promise(r => { vid.onseeked = r; setTimeout(r, 1500); });
     }
   } catch (e) { msg('Fotocamera non disponibile: serve il permesso e una pagina https.', 'bad'); return; }
-  resetSet(); running = true; fit(); loop();
+  W = { set: 1, done: [] }; resetSet(); running = true; fit(); loop();
   if (Q.get('plate')) { const [x, y, r] = Q.get('plate').split(',').map(Number); setPlate(x, y, r); }
 }
 function stop() {
@@ -335,7 +357,8 @@ function frame(t) {
     try { pose = pick(landmarker.detectForVideo(vid, ts).landmarks); } catch {}
   }
   let bar = null;
-  if (S.stage === 'live') { bar = plate.track(vid, S.lt == null ? .033 : t - S.lt); S.lt = t; if (bar) kin(t, bar, pose); else if (!plate.ok) { S.stage = 'plate1'; if (mode === 'file') vid.pause(); msg('Disco perso: toccalo di nuovo al centro', 'bad'); say('Disco perso', true); } }
+  if (S.stage === 'live') { bar = plate.track(vid, S.lt == null ? .033 : t - S.lt); S.lt = t; if (bar) { if (S.lostMsg) { S.lostMsg = false; msg(S.resting ? 'Recupero' : 'Disco ritrovato', 'ok'); } if (!S.resting && !S.done) kin(t, bar, pose); }
+    else if (!plate.ok && !S.lostMsg) { S.lostMsg = true; msg('Disco non visibile: rientra nell\'inquadratura (o tocca "Rifai disco")', 'bad'); if (!S.resting) say('Disco non visibile', true); } }
   if (pose) S.lastPose = pose;
   check(pose);
   draw(pose, bar);
@@ -345,7 +368,7 @@ function pick(L) {
   if (!L || !L.length) return null;
   const W = vid.videoWidth, H = vid.videoHeight;
   const P = L.map(p => p.map(q => ({ x: q.x * W, y: q.y * H, v: q.visibility ?? 1 })));
-  const ref = S.lastPose ? S.lastPose.hip : (S.stage === 'live' ? { x: plate.px / plate.s, y: plate.py / plate.s } : null);
+  const ref = S.stage === 'live' && plate.r ? { x: plate.px / plate.s + .6 * plate.r, y: plate.py / plate.s + 2 * plate.r } : (S.lastPose ? S.lastPose.hip : null);
   const hipOf = p => ({ x: (p[23].x + p[24].x) / 2, y: (p[23].y + p[24].y) / 2 });
   let k = 0;
   if (ref && P.length > 1) { const d = P.map(p => { const h = hipOf(p); return Math.hypot(h.x - ref.x, h.y - ref.y); }); k = d.indexOf(Math.min(...d)); }
@@ -357,15 +380,18 @@ const kneeAng = p => { const a = [p.hip.x - p.knee.x, p.hip.y - p.knee.y], b = [
   return Math.acos(Math.max(-1, Math.min(1, (a[0] * b[0] + a[1] * b[1]) / (Math.hypot(...a) * Math.hypot(...b))))) * 180 / Math.PI; };
 
 function check(pose) {
-  if (S.stage === 'live' && S.st === 'top' && pose && pose.vis < .5) { if (S.hint !== 'feet') { S.hint = 'feet'; msg('Inquadra anche ginocchia e piedi', 'bad'); } }
-  else if (S.hint === 'feet') { S.hint = ''; msg('Pronto. Parti quando vuoi.', 'ok'); }
+  const bad = S.stage === 'live' && S.st === 'top' && !S.resting && !S.done && pose && pose.vis < .5, now = performance.now();
+  if (bad !== !!S.badNow) { S.badNow = bad; S.badT = now; }
+  if (now - (S.badT || 0) < 1500) return;                       // cambia messaggio solo se dura 1,5 s
+  if (bad && S.hint !== 'feet') { S.hint = 'feet'; msg('Inquadra anche ginocchia e piedi', 'bad'); }
+  else if (!bad && S.hint === 'feet') { S.hint = ''; msg('Pronto. Parti quando vuoi.', 'ok'); }
 }
 
 /* ---------- cinematica e ripetizioni ---------- */
 function kin(t, bar, pose) {
   const h = -bar.y / S.pxm;                     // altezza in m (su = +)
   S.hist.push({ t, h }); if (S.hist.length > 90) S.hist.shift();
-  const n = Math.min(6, S.hist.length); let v = 0;
+  let n = 0; while (n < S.hist.length && (n < 3 || t - S.hist[S.hist.length - 1 - n].t <= .2)) n++; let v = 0;
   if (n >= 3) { const a = S.hist.slice(-n), mt = a.reduce((s, o) => s + o.t, 0) / n, mh = a.reduce((s, o) => s + o.h, 0) / n;
     let num = 0, den = 0; for (const o of a) { num += (o.t - mt) * (o.h - mh); den += (o.t - mt) ** 2; } v = den > 0 ? num / den : 0; }
   S.v = v; $('velN').innerHTML = `${Math.abs(v).toFixed(2)}<small> m/s</small>`;
@@ -395,7 +421,7 @@ function repDone(t, h) {
   const c = S.cur, rom = h - c.min, dur = Math.max(.15, t - c.tb), mcv = rom / dur;
   const near = (S.fh || []).filter(([ft]) => Math.abs(ft - c.tb) < .25).map(o => o[1]);
   if (near.length) c.femur = Math.min(...near);
-  const rep = { n: S.reps.length + 1, mcv, peak: c.peak, ecc: c.tb - c.t0, con: dur, rom: S.top - c.min, femur: c.femur, knee: c.knee };
+  const rep = { n: S.reps.length + 1, mcv, peak: Math.max(c.peak, mcv), ecc: c.tb - c.t0, con: dur, rom: S.top - c.min, femur: c.femur, knee: c.knee };
   S.best = Math.max(S.best, mcv); rep.vl = (1 - mcv / S.best) * 100;
   rep.depthOk = C.depth > 90 || rep.femur == null ? null : rep.femur <= C.depth;
   S.reps.push(rep); S.st = 'top'; S.still = 0; S.cur = null; setRep();
@@ -423,8 +449,10 @@ function rpeOf(v) {
   return TABLE.find(([th]) => v >= th)[1];
 }
 function finish() {
-  if (S.done) return; S.done = true; vid.pause();
-  const R = S.reps; $('sum').classList.remove('hidden'); $('sTitle').textContent = R.length >= C.reps ? 'Serie completata' : 'Serie chiusa';
+  if (S.done) return; S.done = true; if (mode === 'file') vid.pause();
+  const R = S.reps; $('sum').classList.remove('hidden'); const lastSet = mode !== 'cam' || W.set >= C.sets;
+  $('sTitle').textContent = mode === 'cam' ? `Serie ${W.set} di ${C.sets}` + (lastSet ? ': fine!' : '') : (R.length >= C.reps ? 'Serie completata' : 'Serie chiusa');
+  $('sAgain').textContent = lastSet ? (mode === 'cam' ? 'Rifai una serie' : 'Rianalizza') : `Recupero e serie ${W.set + 1}`;
   $('sumSub').textContent = `Back squat · ${C.load} kg · ${R.length} rip. su ${C.reps} · RPE obiettivo ${C.rpe}`;
   if (!R.length) { $('sRpe').textContent = '–'; $('sVl').textContent = '–'; $('sAdv').textContent = 'Nessuna ripetizione riconosciuta: controlla che il disco resti inquadrato.'; $('sTb').innerHTML = ''; return; }
   const last = R[R.length - 1], est = rpeOf(last.mcv), vl = Math.max(...R.map(r => r.vl));
@@ -439,7 +467,9 @@ function finish() {
   if (shallow) adv += ` ${shallow} rip. sopra la profondità richiesta.`;
   $('sAdv').textContent = adv;
   $('sTb').innerHTML = R.map(r => `<tr><td>${r.n}</td><td>${r.mcv.toFixed(2)}</td><td>${r.peak.toFixed(2)}</td><td>${r.ecc.toFixed(1)} s</td><td style="color:${r.depthOk === false ? 'var(--red)' : r.depthOk ? 'var(--lime)' : 'var(--mut)'}">${r.femur == null ? '–' : (r.femur > 0 ? '+' : '') + r.femur.toFixed(0) + '°'}</td></tr>`).join('');
-  const rec = { t: Date.now(), ex: 'Back squat', load: C.load, rpeTarget: C.rpe, rpeEst: est, rpeMe: null,
+  W.done[W.set - 1] = R.map(r => r.mcv);
+  if (mode === 'cam' && W.set >= C.sets && W.done.length > 1) $('sAdv').textContent += ' Allenamento: ' + W.done.map((d, i) => `serie ${i + 1} ${d.length} rip. a ${d.length ? (d.reduce((a, b) => a + b, 0) / d.length).toFixed(2) : '–'} m/s`).join(' · ') + '.';
+  const rec = { t: Date.now(), ex: 'Back squat', set: W.set, load: C.load, rpeTarget: C.rpe, rpeEst: est, rpeMe: null,
     reps: R.map(r => ({ mcv: +r.mcv.toFixed(3), peak: +r.peak.toFixed(3), ecc: +r.ecc.toFixed(2), femur: r.femur == null ? null : +r.femur.toFixed(1) })) };
   const hist = store.get('vbt.hist', []); hist.push(rec); store.set('vbt.hist', hist.slice(-200)); window.__last = rec;
   $('sMyRpe').innerHTML = [6, 7, 7.5, 8, 8.5, 9, 9.5, 10].map(x => `<button data-r="${x}">${String(x).replace('.', ',')}</button>`).join('');
@@ -480,14 +510,32 @@ function draw(pose, bar) {
 /* ---------- eventi ---------- */
 $('goCam').onclick = () => start('cam');
 $('goFile').onclick = () => $('file').click();
+function tab(v) { $('tabLive').classList.toggle('on', !v); $('tabVid').classList.toggle('on', v);
+  $('pLive').classList.toggle('hidden', v); $('pVid').classList.toggle('hidden', !v); $('goCam').classList.toggle('hidden', v); $('goFile').classList.toggle('hidden', !v);
+  document.querySelectorAll('.lv').forEach(e => e.classList.toggle('hidden', v)); }
+$('tabLive').onclick = () => tab(false); $('tabVid').onclick = () => tab(true);
+let restI = null;
+function endRest() { clearInterval(restI); restI = null; $('rest').classList.add('hidden'); S.resting = false; S.top = null; S.still = 0; S.st = 'top';
+  msg(`Serie ${W.set}: parti quando vuoi`, 'ok'); say(`Via, serie ${NUM[W.set] || W.set}`, true); }
+function startRest() {
+  const keep = S.stage === 'live'; resetSet(); W.set++; setRep();
+  if (keep) { S.stage = 'live'; S.pxm = plate.pxm; msg('Recupero', 'ok'); } S.resting = true;
+  let left = C.rest; const show = () => { $('restT').textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`; };
+  $('restN').textContent = `Poi serie ${W.set} di ${C.sets} · ${C.reps} rip.`; $('rest').classList.remove('hidden'); show();
+  restI = setInterval(() => { left--; show(); if (left === 30) say('Trenta secondi'); if (left === 10) say('Dieci secondi'); if (left <= 0) endRest(); }, 1000);
+}
+$('bSkip').onclick = () => endRest();
 $('file').onchange = e => { const f = e.target.files[0]; if (f) start('file', f); e.target.value = ''; };
 $('bReset').onclick = () => { S.stage = 'plate1'; msg('Tocca il centro del disco'); if (mode === 'file') vid.pause(); };
 $('bEnd').onclick = () => finish();
 vid.addEventListener('ended', () => { if (running && S && !S.done) finish(); });
-$('sAgain').onclick = () => { $('sum').classList.add('hidden'); resetSet(); if (mode === 'file') { vid.currentTime = 0; } };
-$('sHome').onclick = () => stop();
+$('sAgain').onclick = () => { $('sum').classList.add('hidden');
+  if (mode === 'cam' && W.set < C.sets) return startRest();
+  const keep = S.stage === 'live'; resetSet(); if (mode === 'cam' && keep) { S.stage = 'live'; S.pxm = plate.pxm; msg('Parti quando vuoi', 'ok'); }
+  if (mode === 'file') { vid.currentTime = 0; } };
+$('sHome').onclick = () => { clearInterval(restI); stop(); };
 $('sCopy').onclick = async () => { try { await navigator.clipboard.writeText(copyText()); $('sCopy').textContent = 'Copiato'; } catch { $('sCopy').textContent = 'Copia non riuscita'; } setTimeout(() => $('sCopy').textContent = 'Copia risultati', 1500); };
-window.__vbt = { start, get S() { return S; }, said, plate };
+window.__vbt = { start, get S() { return S; }, get W() { return W; }, said, plate, setPlate };
 }
 </script>
 </body>
