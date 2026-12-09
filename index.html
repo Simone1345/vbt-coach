@@ -76,7 +76,7 @@ label.f input,label.f select{min-height:46px;border-radius:10px;border:1px solid
       <button class="btn hidden" id="goFile">Scegli il video</button>
     </div>
     <input type="file" id="file" accept="video/*" class="hidden">
-    <p class="small" style="margin:12px 0 0">Telefono fermo, di lato all'atleta, a 2–3 m. Disco e piedi devono restare sempre nell'inquadratura.</p>
+    <p class="small" style="margin:12px 0 0">Telefono fermo, di lato all'atleta, a 2–3 m. Il disco viene riconosciuto da solo (cerchio verde): se aggancia quello sbagliato, tocca il disco giusto.</p>
   </div>
 
   <div class="ex" id="hist"><div class="top"><span class="name" style="font-size:20px">Ultime serie</span></div><div id="histList" class="small">Nessuna serie salvata.</div></div>
@@ -135,7 +135,7 @@ label.f input,label.f select{min-height:46px;border-radius:10px;border:1px solid
   <div class="foot">
     <div id="msg">Caricamento del modello…</div>
     <div class="row">
-      <button class="btn sec" id="bReset">Rifai disco</button>
+      <button class="btn sec" id="bReset">Cerca disco</button>
       <button class="btn" id="bEnd">Fine serie</button>
     </div>
   </div>
@@ -207,85 +207,164 @@ function say(t, urgent) {
 }
 const rpeWords = r => (r % 1 ? NUM[Math.floor(r)] + ' e mezzo' : NUM[r]);
 
-/* ---------- tracker del disco (correlazione normalizzata) ---------- */
-class Plate {
-  constructor() { this.cv = document.createElement('canvas'); this.cx = this.cv.getContext('2d', { willReadFrequently: true }); }
-  gray(v) {
-    const w = this.w, h = this.h; this.cx.drawImage(v, 0, 0, w, h);
-    const d = this.cx.getImageData(0, 0, w, h).data, g = this.g;
+/* ---------- riconoscimento automatico del disco (trasformata di Hough sui bordi) ---------- */
+class Disc {
+  constructor() { this.cv = document.createElement('canvas'); this.cx = this.cv.getContext('2d', { willReadFrequently: true }); this.reset(); }
+  reset() { this.state = 'search'; this.hyp = []; this.cands = []; this.lost = 0; this.ok = false; this.n = 0; this.tapAt = null; this.r = 0; }
+  prep(v) {
+    const vw = v.videoWidth, vh = v.videoHeight, s = 270 / Math.min(vw, vh), w = Math.round(vw * s), h = Math.round(vh * s);
+    if (w !== this.w || h !== this.h) { this.w = w; this.h = h; this.cv.width = w; this.cv.height = h; const N = w * h;
+      this.g = new Float32Array(N); this.t = new Float32Array(N); this.gx = new Float32Array(N); this.gy = new Float32Array(N); this.acc = new Float32Array(N); }
+    this.s = s; this.cx.drawImage(v, 0, 0, w, h);
+    const d = this.cx.getImageData(0, 0, w, h).data, g = this.g, t = this.t;
     for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = d[j] * .299 + d[j + 1] * .587 + d[j + 2] * .114;
-    return g;
+    for (let y = 0; y < h; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x; t[i] = (g[i - 1] + 2 * g[i] + g[i + 1]) * .25; }
+    for (let y = 1; y < h - 1; y++) for (let x = 0; x < w; x++) { const i = y * w + x; g[i] = (t[i - w] + 2 * t[i] + t[i + w]) * .25; }
+    const E = []; let sum = 0, sq = 0, cnt = 0;
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      const ax = g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - 1] - g[i + w - 1];
+      const ay = g[i + w - 1] + 2 * g[i + w] + g[i + w + 1] - g[i - w - 1] - 2 * g[i - w] - g[i - w + 1];
+      this.gx[i] = ax; this.gy[i] = ay; const m = Math.hypot(ax, ay); this.acc[i] = m; sum += m; sq += m * m; cnt++;
+    }
+    const mean = sum / cnt, th = Math.max(24, mean + 1.4 * Math.sqrt(Math.max(0, sq / cnt - mean * mean)));
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x, m = this.acc[i]; if (m < th) continue;
+      const nx = this.gx[i] / m, ny = this.gy[i] / m;                   // non-maximum suppression lungo il gradiente
+      const j1 = Math.round(y + ny) * w + Math.round(x + nx), j2 = Math.round(y - ny) * w + Math.round(x - nx);
+      if (this.acc[j1] > m || this.acc[j2] > m) continue;
+      E.push(x, y, nx, ny);
+    }
+    this.E = E;
   }
-  init(v, x, y, r, D) {
-    this.s = Math.min(1, 26 / r); this.w = Math.round(v.videoWidth * this.s); this.h = Math.round(v.videoHeight * this.s);
-    this.cv.width = this.w; this.cv.height = this.h; this.g = new Float32Array(this.w * this.h);
-    this.r = r; this.pxm = 2 * r / D; this.px = x * this.s; this.py = y * this.s; this.vx = 0; this.vy = 0; this.lost = 0; this.lostT = 0;
-    const rr = this.half = Math.max(6, Math.round(r * this.s * .88)), off = [];
-    for (let j = -rr; j <= rr; j++) for (let i = -rr; i <= rr; i++) if (i * i + j * j <= rr * rr) off.push(j * this.w + i);
-    this.off = Int32Array.from(off); this.tpl = new Float32Array(off.length);
-    this.pending = this.grab(this.gray(v), this.tpl) < 2; this.tpl0 = this.tpl.slice(); this.ok = true; this.score = 1;
+  // trova cerchi: roi = [x0,y0,x1,y1] in px ridotti per il centro, raggi in px ridotti
+  find(rmin, rmax, roi, K) {
+    const w = this.w, h = this.h, acc = this.acc, E = this.E; acc.fill(0);
+    const [x0, y0, x1, y1] = roi || [0, 0, w, h], st = rmax - rmin > 30 ? 2 : 1;
+    for (let k = 0; k < E.length; k += 4) {
+      const x = E[k], y = E[k + 1], nx = E[k + 2], ny = E[k + 3];
+      for (let r = rmin; r <= rmax; r += st) for (const sg of [1, -1]) {
+        const cx = Math.round(x - sg * nx * r), cy = Math.round(y - sg * ny * r);
+        if (cx >= x0 && cx < x1 && cy >= y0 && cy < y1) acc[cy * w + cx] += 1;
+      }
+    }
+    const peaks = [];
+    for (let y = Math.max(2, y0); y < Math.min(h - 2, y1); y++) for (let x = Math.max(2, x0); x < Math.min(w - 2, x1); x++) {
+      const i = y * w + x; let v = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) v += acc[i + dy * w + dx];
+      if (v >= 12) peaks.push([v, x, y]);
+    }
+    peaks.sort((a, b) => b[0] - a[0]);
+    const out = [];
+    for (const [, px, py] of peaks) {
+      if (out.length >= (K || 6)) break;
+      if (out.some(c => Math.hypot(c.x - px, c.y - py) < Math.max(6, c.r * .5))) continue;
+      const c = this.fit(px, py, rmin, rmax); if (c) out.push(c);
+      if (out.length === 0 && peaks.indexOf(peaks.find(q => q[1] === px && q[2] === py)) > 40) break;
+    }
+    return out;
   }
-  grab(g, out) {
-    const c = Math.round(this.py) * this.w + Math.round(this.px), O = this.off; let m = 0;
-    for (let k = 0; k < O.length; k++) { const val = g[c + O[k]] ?? 0; out[k] = val; m += val; }
-    m /= O.length; let s = 0; for (let k = 0; k < out.length; k++) { out[k] -= m; s += out[k] * out[k]; }
-    const sd = Math.sqrt(s); s = sd || 1; for (let k = 0; k < out.length; k++) out[k] /= s;
-    return sd / Math.sqrt(O.length);
+  fit(cx, cy, rmin, rmax) {           // raggio dal supporto sul perimetro, poi fit ai minimi quadrati
+    const E = this.E, H = new Float32Array(rmax + 3);
+    for (let k = 0; k < E.length; k += 4) {
+      const dx = E[k] - cx, dy = E[k + 1] - cy, d = Math.hypot(dx, dy); if (d < rmin - 1 || d > rmax + 1) continue;
+      if (Math.abs((dx * E[k + 2] + dy * E[k + 3]) / d) > .85) H[Math.round(d)] += 1;
+    }
+    let br = 0, bs = 0;
+    for (let r = rmin; r <= rmax; r++) { const sp = (H[r - 1] + H[r] + H[r + 1]) / (2 * Math.PI * r); if (sp > bs) { bs = sp; br = r; } }
+    if (bs < .2) return null;
+    let n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sxz = 0, syz = 0, sz = 0;
+    for (let k = 0; k < E.length; k += 4) {
+      const dx = E[k] - cx, dy = E[k + 1] - cy, d = Math.hypot(dx, dy);
+      if (Math.abs(d - br) > 2.5 || Math.abs((dx * E[k + 2] + dy * E[k + 3]) / d) < .85) continue;
+      const x = E[k], y = E[k + 1], z = x * x + y * y; n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; sxz += x * z; syz += y * z; sz += z;
+    }
+    let X = cx, Y = cy, R = br;
+    if (n > 12) {                     // Kasa: x²+y² + D x + E y + F = 0
+      const A = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]], B = [-sxz, -syz, -sz];
+      const det = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+      const D0 = det(A);
+      if (Math.abs(D0) > 1e-6) {
+        const sol = [0, 1, 2].map(c => det(A.map((row, i) => row.map((v, j) => (j === c ? B[i] : v)))) / D0);
+        const X2 = -sol[0] / 2, Y2 = -sol[1] / 2, R2 = Math.sqrt(Math.max(0, X2 * X2 + Y2 * Y2 - sol[2]));
+        if (Math.hypot(X2 - cx, Y2 - cy) < 4 && Math.abs(R2 - br) < 4) { X = X2; Y = Y2; R = R2; }
+      }
+    }
+    return { x: X, y: Y, r: R, sc: Math.min(1, bs) };
   }
-  reacquire(g) {                                     // ricerca su tutto il fotogramma con il modello iniziale
-    const keep = this.tpl; this.tpl = this.tpl0; let best = -2, bx = 0, by = 0;
-    for (let y = this.half; y < this.h - this.half; y += 2) for (let x = this.half; x < this.w - this.half; x += 2) {
-      const z = this.zncc(g, x, y); if (z > best) { best = z; bx = x; by = y; } }
-    this.tpl = keep;
-    if (best > .6) { this.px = bx; this.py = by; this.vx = this.vy = 0; this.tpl = this.tpl0.slice(); this.lost = this.lost > 8 ? 4 : this.lost; }
-  }
-  zncc(g, cx, cy) {
-    const rr = this.half; if (cx - rr < 0 || cy - rr < 0 || cx + rr >= this.w || cy + rr >= this.h) return -2;
-    const c = cy * this.w + cx, O = this.off, T = this.tpl, N = O.length; let sm = 0, sq = 0, cr = 0;
-    for (let k = 0; k < N; k++) { const p = g[c + O[k]]; sm += p; sq += p * p; cr += p * T[k]; }
-    const varp = sq - sm * sm / N; return varp > 1e-3 ? cr / Math.sqrt(varp) : 0;
-  }
-  track(v, dt) {
-    const g = this.gray(v), T = this.tpl;
-    if (this.pending) { this.pending = this.grab(g, T) < 2; this.tpl0 = T.slice(); return this.pending ? null : { x: this.px / this.s, y: this.py / this.s }; }
+  // un passo per fotogramma; hint = punto (px video) vicino a cui dovrebbe stare il bilanciere (spalle/polsi)
+  update(v, dt, hint) {
+    this.prep(v); const m = Math.min(this.w, this.h), s = this.s;
+    if (this.state === 'search') {
+      const C = this.find(Math.round(m * .06), Math.round(m * .34), null, 6).filter(c => c.sc > .38);
+      this.cands = C.map(c => ({ x: c.x / s, y: c.y / s, r: c.r / s, sc: c.sc }));
+      if (this.tapAt) {
+        const [tx, ty] = this.tapAt; this.tapAt = null;
+        const all = this.find(Math.round(m * .05), Math.round(m * .36), null, 10).map(c => ({ ...c, d: Math.hypot(c.x - tx * s, c.y - ty * s) - c.r }));
+        const pick = all.filter(c => c.d < c.r * .5).sort((a, b) => a.d - b.d)[0];
+        if (pick) return this.lock(pick);
+        return null;
+      }
+      for (const h of this.hyp) h.seen = false;
+      for (const c of C) {
+        const h = this.hyp.filter(h => !h.seen && Math.hypot(h.x - c.x, h.y - c.y) < Math.max(6, 1.1 * h.r) && Math.abs(h.r - c.r) < .12 * h.r)
+          .sort((a, b) => Math.hypot(a.x - c.x, a.y - c.y) - Math.hypot(b.x - c.x, b.y - c.y))[0];
+        if (h) { h.x = c.x; h.y = c.y; h.r = .7 * h.r + .3 * c.r; h.n++; h.sc = .7 * h.sc + .3 * c.sc; h.seen = true; h.miss = 0; }
+        else this.hyp.push({ ...c, n: 1, miss: 0, seen: true });
+      }
+      this.hyp = this.hyp.filter(h => h.seen || ++h.miss < 4);
+      const ready = this.hyp.filter(h => h.n >= 5);
+      if (ready.length) {
+        const val = h => h.r * h.sc * (hint ? Math.exp(-Math.hypot(h.x - hint.x * s, h.y - hint.y * s) / (3 * h.r)) : 1);
+        return this.lock(ready.sort((a, b) => val(b) - val(a))[0]);
+      }
+      return null;
+    }
+    // agganciato: cerca solo vicino alla posizione prevista e con raggio simile
     dt = Math.min(.5, Math.max(.01, dt || .033));
-    const ex = Math.round(this.px + this.vx * dt), ey = Math.round(this.py + this.vy * dt);
-    const R = Math.min(48, Math.max(5, Math.ceil(2.2 * dt * this.pxm * this.s) + 3 + this.lost * 4)), st = R > 14 ? 2 : 1;
-    let best = -2, bi = 0, bj = 0;
-    for (let dj = -R; dj <= R; dj += st) for (let di = -R; di <= R; di += st) {
-      const z = this.zncc(g, ex + di, ey + dj); if (z > best) { best = z; bi = di; bj = dj; } }
-    if (st > 1) { const ci = bi, cj = bj;
-      for (let dj = cj - 1; dj <= cj + 1; dj++) for (let di = ci - 1; di <= ci + 1; di++) {
-        const z = this.zncc(g, ex + di, ey + dj); if (z > best) { best = z; bi = di; bj = dj; } } }
-    this.score = best; if ((this.log ||= []).length > 400) this.log.shift(); this.log.push([+dt.toFixed(3), +best.toFixed(2), R, Math.round(this.px / this.s), Math.round(this.py / this.s)]);
-    if (best < .35) { this.lost++; this.lostT += dt; this.ok = this.lostT < .6; if (this.lost % 8 === 0) this.reacquire(g); return null; }
-    const at = (i, j) => this.zncc(g, ex + i, ey + j);
-    const sub = (a, b, c) => { const d = a - 2 * b + c; return d < 0 && a > -2 && c > -2 ? Math.max(-.5, Math.min(.5, .5 * (a - c) / d)) : 0; };
-    const fx = sub(at(bi - 1, bj), best, at(bi + 1, bj)), fy = sub(at(bi, bj - 1), best, at(bi, bj + 1));
-    const nx = ex + bi + fx, ny = ey + bj + fy;
-    this.vx = .5 * this.vx + .5 * (nx - this.px) / dt; this.vy = .5 * this.vy + .5 * (ny - this.py) / dt;
-    this.px = nx; this.py = ny; this.lost = 0; this.lostT = 0; this.ok = true;
-    if (best > .6) { const nt = new Float32Array(T.length); this.grab(g, nt); let s = 0;
-      for (let k = 0; k < T.length; k++) { T[k] = .88 * T[k] + .12 * nt[k]; s += T[k] * T[k]; } s = Math.sqrt(s); for (let k = 0; k < T.length; k++) T[k] /= s; }
-    return { x: this.px / this.s, y: this.py / this.s };
+    const R = this.rs, ex = this.xs + this.vx * dt, ey = this.ys + this.vy * dt;
+    const wide = this.lost > 4, px = wide ? 1e4 : R * .35 + 6 + this.lost * 4, pad = wide ? 1e4 : R * .6 + Math.abs(this.vy * dt) + 8 + this.lost * 6;
+    const roi = [Math.floor(ex - px), Math.floor(ey - pad), Math.ceil(ex + px), Math.ceil(ey + pad)];
+    const C = this.find(Math.max(4, Math.round(R * .88)), Math.round(R * 1.12) + 1, roi, wide ? 6 : 4)
+      .filter(c => c.sc > (wide ? .4 : .28) && Math.abs(this.inner(c) - this.ref) < 40);
+    const cost = c => (wide ? 0 : Math.hypot(c.x - ex, c.y - ey) / R) - 2 * c.sc;
+    const c = C.sort((a, b) => cost(a) - cost(b))[0];
+    if (!c) { this.lost++; this.ok = this.lost < 20; return null; }
+    const nvx = (c.x - this.xs) / dt, nvy = (c.y - this.ys) / dt;
+    this.vx = this.lost ? 0 : .5 * this.vx + .5 * nvx; this.vy = this.lost ? 0 : .5 * this.vy + .5 * nvy;
+    this.xs = c.x; this.ys = c.y; this.sc = c.sc; this.lost = 0; this.ok = true; this.n++;
+    if (this.n < 90) { this.rs = .95 * this.rs + .05 * c.r; this.r = this.rs / s; }
+    return { x: c.x / s, y: c.y / s };
   }
+  inner(c) {                         // luminosità media dentro il cerchio (il disco ha un aspetto suo: lo usiamo per non confonderlo)
+    let m = 0, n = 0; for (let k = 0; k < 32; k++) { const a = k * Math.PI / 8, rr = c.r * (k < 16 ? .45 : .75);
+      const x = Math.round(c.x + rr * Math.cos(a)), y = Math.round(c.y + rr * Math.sin(a)); if (x >= 0 && y >= 0 && x < this.w && y < this.h) { m += this.g[y * this.w + x]; n++; } }
+    return n ? m / n : 0;
+  }
+  lock(c) {
+    this.ref = this.inner(c); this.state = 'lock'; this.xs = c.x; this.ys = c.y; this.rs = c.r; this.vx = this.vy = 0; this.lost = 0; this.ok = true; this.n = 0; this.sc = c.sc;
+    this.r = c.r / this.s; this.hyp = []; this.cands = []; this.onLock && this.onLock();
+    return { x: c.x / this.s, y: c.y / this.s };
+  }
+  get x() { return this.xs / this.s; } get y() { return this.ys / this.s; }
 }
 
 /* ---------- stato sessione ---------- */
 const vid = $('vid'), ov = $('ov'), g2 = ov.getContext('2d');
-let landmarker = null, plate = new Plate(), C = null, mode = 'cam', running = false;
+let landmarker = null, plate = new Disc(), C = null, mode = 'cam', running = false;
 let S; // stato serie
 let W = { set: 1, done: [] }; // stato allenamento
 function resetSet() {
-  S = { stage: 'plate1', tap1: null, pxm: 0, hist: [], path: [], top: null, st: 'top', still: 0,
+  S = { stage: 'search', pxm: 0, hist: [], path: [], top: null, st: 'top', still: 0,
         cur: null, reps: [], best: 0, lastPose: null, femur: null, done: false, hint: '' };
-  $('chips').innerHTML = ''; setRep(); msg('Tocca il centro del disco (il mozzo del bilanciere)');
+  $('chips').innerHTML = ''; setRep();
+  if (plate.state === 'lock') { S.stage = 'live'; S.pxm = 2 * plate.r / C.disc; } else msg('Cerco il disco… tieni il telefono fermo, disco tutto inquadrato');
 }
 function msg(t, cls) { const m = $('msg'); m.textContent = t; m.className = cls || ''; }
 function setRep() { $('repN').innerHTML = `${S.reps.length}<small>/${C.reps}</small>`; $('setL').textContent = mode === 'cam' ? `serie ${W.set} di ${C.sets}` : 'ripetizioni'; }
 
 async function loadModel() {
-  if (landmarker) return;
+  if (landmarker || Q.has('nopose')) return;
   const { FilesetResolver, PoseLandmarker } = await import(`${MP}/vision_bundle.mjs`);
   const fs = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
   const mk = d => PoseLandmarker.createFromOptions(fs, { baseOptions: { modelAssetPath: MODEL, delegate: d },
@@ -309,8 +388,8 @@ async function start(m, file) {
       await new Promise(r => vid.onloadeddata = r); vid.pause(); vid.currentTime = +(Q.get('t0') || 0); await new Promise(r => { vid.onseeked = r; setTimeout(r, 1500); });
     }
   } catch (e) { msg('Fotocamera non disponibile: serve il permesso e una pagina https.', 'bad'); return; }
-  W = { set: 1, done: [] }; resetSet(); running = true; fit(); loop();
-  if (Q.get('plate')) { const [x, y, r] = Q.get('plate').split(',').map(Number); setPlate(x, y, r); }
+  plate.reset(); W = { set: 1, done: [] }; resetSet(); running = true; fit(); loop();
+  if (m === 'file') vid.play();
 }
 function stop() {
   running = false; vid.pause(); vid.srcObject?.getTracks().forEach(t => t.stop()); vid.srcObject = null;
@@ -326,19 +405,17 @@ function fit() {
 }
 addEventListener('resize', fit);
 const toS = (x, y) => [MAP.ox + x * MAP.s, MAP.oy + y * MAP.s];
-ov.addEventListener('pointerdown', e => {
-  if (!S || (S.stage !== 'plate1' && S.stage !== 'plate2')) return;
+ov.addEventListener('pointerdown', e => {            // tocco = "il disco è questo": sceglie il cerchio più vicino
+  if (!S) return;
   const r = ov.getBoundingClientRect(), x = (e.clientX - r.left - MAP.ox) / MAP.s, y = (e.clientY - r.top - MAP.oy) / MAP.s;
-  if (S.stage === 'plate1') { S.tap1 = [x, y]; S.stage = 'plate2'; msg('Ora tocca il bordo esterno del disco'); }
-  else setPlate(S.tap1[0], S.tap1[1], Math.hypot(x - S.tap1[0], y - S.tap1[1]));
+  plate.reset(); plate.tapAt = [x, y]; S.stage = 'search'; msg('Cerco il disco dove hai toccato…');
+  if (mode === 'file' && vid.paused) frame(vid.currentTime);
 });
-function setPlate(x, y, r) {
-  if (r < 15) { S.stage = 'plate1'; msg('Disco troppo piccolo: avvicina il telefono e riprova'); return; }
-  plate.init(vid, x, y, r, C.disc); S.lt = null; S.pxm = 2 * r / C.disc; S.stage = 'live';
-  msg(mode === 'cam' ? 'Pronto. Parti quando vuoi.' : 'Pronto: avvio il video', 'ok');
-  say('Pronto');
-  if (mode === 'file') vid.play();
-}
+plate.onLock = () => {
+  S.stage = 'live'; S.lt = null; S.pxm = 2 * plate.r / C.disc; S.top = null; S.still = 0; S.st = 'top';
+  msg(S.resting ? 'Recupero · disco agganciato ✓' : mode === 'file' ? 'Disco agganciato ✓ Analizzo dall\'inizio' : 'Disco agganciato ✓ Parti quando vuoi', 'ok'); say('Disco agganciato', true);
+  if (mode === 'file' && !S.rewound && vid.currentTime > .3) { S.rewound = true; plate.lost = 5; S.hist = []; S.path = []; S.lt = null; vid.currentTime = 0; }
+};
 
 /* ---------- loop ---------- */
 function loop() {
@@ -346,19 +423,29 @@ function loop() {
   const cb = (now, meta) => { if (!running) return; frame(meta ? meta.mediaTime : vid.currentTime); loop(); };
   if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(cb); else requestAnimationFrame(() => cb());
 }
-let lastTs = -1;
+let lastTs = -1, poseMs = 0;
 function frame(t) {
   if (!vid.videoWidth) return;
   if (MAP.s === 1 && ov.clientWidth) fit();
   let pose = null;
-  if (landmarker) {
+  S.fc = (S.fc || 0) + 1;
+  const every = poseMs > 45 ? 3 : poseMs > 25 ? 2 : 1;          // telefono lento: lo scheletro meno spesso, il disco sempre
+  if (landmarker && S.fc % every === 0) {
     const ts = Math.max(lastTs + 1, Math.round(performance.now()));
-    lastTs = ts;
+    lastTs = ts; const t0 = performance.now();
     try { pose = pick(landmarker.detectForVideo(vid, ts).landmarks); } catch {}
+    poseMs = .8 * poseMs + .2 * (performance.now() - t0);
+  } else pose = S.lastPose;
+  let bar = null; const dt = S.lt == null ? .033 : t - S.lt; S.lt = t;
+  const hint = pose && pose.wrist && pose.wrist.v > .4 ? pose.wrist : pose ? pose.shoulder : null;
+  if (S.stage === 'search') plate.update(vid, dt, hint);
+  else if (S.stage === 'live') {
+    bar = plate.update(vid, dt, hint);
+    if (plate.n < 90) S.pxm = 2 * plate.r / C.disc;
+    if (bar) { if (S.lostMsg) { S.lostMsg = false; msg(S.resting ? 'Recupero' : 'Disco ritrovato', 'ok'); } if (!S.resting && !S.done) kin(t, bar, pose); }
+    else if (!plate.ok && !S.lostMsg) { S.lostMsg = true; msg('Disco non visibile: rientra nell\'inquadratura', 'bad'); if (!S.resting) say('Disco non visibile', true); }
+    if (plate.lost > 150) { plate.reset(); S.stage = 'search'; S.lostMsg = false; msg('Cerco il disco…'); }
   }
-  let bar = null;
-  if (S.stage === 'live') { bar = plate.track(vid, S.lt == null ? .033 : t - S.lt); S.lt = t; if (bar) { if (S.lostMsg) { S.lostMsg = false; msg(S.resting ? 'Recupero' : 'Disco ritrovato', 'ok'); } if (!S.resting && !S.done) kin(t, bar, pose); }
-    else if (!plate.ok && !S.lostMsg) { S.lostMsg = true; msg('Disco non visibile: rientra nell\'inquadratura (o tocca "Rifai disco")', 'bad'); if (!S.resting) say('Disco non visibile', true); } }
   if (pose) S.lastPose = pose;
   check(pose);
   draw(pose, bar);
@@ -368,12 +455,13 @@ function pick(L) {
   if (!L || !L.length) return null;
   const W = vid.videoWidth, H = vid.videoHeight;
   const P = L.map(p => p.map(q => ({ x: q.x * W, y: q.y * H, v: q.visibility ?? 1 })));
-  const ref = S.stage === 'live' && plate.r ? { x: plate.px / plate.s + .6 * plate.r, y: plate.py / plate.s + 2 * plate.r } : (S.lastPose ? S.lastPose.hip : null);
+  const ref = S.stage === 'live' && plate.r ? { x: plate.x + .6 * plate.r, y: plate.y + 2 * plate.r } : (S.lastPose ? S.lastPose.hip : null);
   const hipOf = p => ({ x: (p[23].x + p[24].x) / 2, y: (p[23].y + p[24].y) / 2 });
   let k = 0;
   if (ref && P.length > 1) { const d = P.map(p => { const h = hipOf(p); return Math.hypot(h.x - ref.x, h.y - ref.y); }); k = d.indexOf(Math.min(...d)); }
   const p = P[k], L1 = p[23].v + p[25].v + p[27].v, R1 = p[24].v + p[26].v + p[28].v, [hi, kn, an] = L1 >= R1 ? [23, 25, 27] : [24, 26, 28];
-  return { hip: p[hi], knee: p[kn], ankle: p[an], vis: Math.min(p[kn].v, p[an].v) };
+  const sh = L1 >= R1 ? 11 : 12, wr = L1 >= R1 ? 15 : 16;
+  return { hip: p[hi], knee: p[kn], ankle: p[an], shoulder: p[sh], wrist: p[wr], vis: Math.min(p[kn].v, p[an].v) };
 }
 const femurAng = p => Math.atan2(p.knee.y - p.hip.y, Math.abs(p.knee.x - p.hip.x)) * 180 / Math.PI;  // + = anca sopra il ginocchio
 const kneeAng = p => { const a = [p.hip.x - p.knee.x, p.hip.y - p.knee.y], b = [p.ankle.x - p.knee.x, p.ankle.y - p.knee.y];
@@ -401,6 +489,7 @@ function kin(t, bar, pose) {
   if (fa != null) { (S.fh ||= []).push([t, fa]); if (S.fh.length > 120) S.fh.shift(); }
 
   if (S.st === 'top') {
+    if (S.top == null) { S.maxH = Math.max(S.maxH ?? -1e9, h); if (h < S.maxH - .12) S.top = S.maxH; }
     S.dt = S.hist.length > 1 ? t - S.hist[S.hist.length - 2].t : .033;
     if (Math.abs(v) < .06) { S.still += S.dt; if (S.still > .3 && (S.top == null || Math.abs(h - S.top) < .15 || h > S.top)) S.top = S.top == null ? h : .8 * S.top + .2 * h; } else S.still = 0;
     if (S.top != null && h < S.top - .12) {
@@ -419,6 +508,8 @@ function kin(t, bar, pose) {
 }
 function repDone(t, h) {
   const c = S.cur, rom = h - c.min, dur = Math.max(.15, t - c.tb), mcv = rom / dur;
+  const romAll = S.top - c.min, prev = S.reps.map(r => r.rom).sort((a, b) => a - b), med = prev.length ? prev[prev.length >> 1] : null;
+  if (romAll < .2 || (med && romAll < .6 * med) || mcv < .06 || dur > 8) { S.st = 'top'; S.still = 0; S.cur = null; return; }   // movimento che non è una ripetizione
   const near = (S.fh || []).filter(([ft]) => Math.abs(ft - c.tb) < .25).map(o => o[1]);
   if (near.length) c.femur = Math.min(...near);
   const rep = { n: S.reps.length + 1, mcv, peak: Math.max(c.peak, mcv), ecc: c.tb - c.t0, con: dur, rom: S.top - c.min, femur: c.femur, knee: c.knee };
@@ -487,7 +578,8 @@ function copyText() {
 /* ---------- disegno ---------- */
 function draw(pose, bar) {
   const W = ov.clientWidth, H = ov.clientHeight; g2.clearRect(0, 0, W, H); g2.lineCap = 'round';
-  if (S.stage === 'plate2' && S.tap1) { const [x, y] = toS(...S.tap1); g2.fillStyle = '#c6f432'; g2.beginPath(); g2.arc(x, y, 7, 0, 7); g2.fill(); }
+  if (S.stage === 'search') { g2.setLineDash([6, 6]); g2.strokeStyle = 'rgba(255,255,255,.75)'; g2.lineWidth = 2;
+    for (const c of plate.cands) { const [x, y] = toS(c.x, c.y); g2.beginPath(); g2.arc(x, y, c.r * MAP.s, 0, 7); g2.stroke(); } g2.setLineDash([]); }
   if (pose) {
     const P = [pose.ankle, pose.knee, pose.hip].map(p => toS(p.x, p.y));
     g2.strokeStyle = '#c6f432'; g2.lineWidth = 5; g2.beginPath(); P.forEach((p, i) => i ? g2.lineTo(...p) : g2.moveTo(...p)); g2.stroke();
@@ -501,8 +593,8 @@ function draw(pose, bar) {
   if (S.stage === 'live') {
     for (let i = 1; i < S.path.length; i++) { const a = S.path[i - 1], b = S.path[i];
       g2.strokeStyle = b.v > .05 ? '#c6f432' : '#3fd0e0'; g2.lineWidth = 4; g2.beginPath(); g2.moveTo(...toS(a.x, a.y)); g2.lineTo(...toS(b.x, b.y)); g2.stroke(); }
-    const [x, y] = toS(plate.px / plate.s, plate.py / plate.s);
-    g2.strokeStyle = plate.score > .6 ? '#3fd0e0' : '#ffb020'; g2.lineWidth = 3; g2.beginPath(); g2.arc(x, y, plate.r * MAP.s, 0, 7); g2.stroke();
+    const [x, y] = toS(plate.x, plate.y);
+    g2.strokeStyle = plate.lost ? '#ffb020' : '#c6f432'; g2.lineWidth = 4; g2.beginPath(); g2.arc(x, y, plate.r * MAP.s, 0, 7); g2.stroke();
     g2.fillStyle = '#3fd0e0'; g2.beginPath(); g2.arc(x, y, 6, 0, 7); g2.fill();
   }
 }
@@ -519,23 +611,23 @@ function endRest() { clearInterval(restI); restI = null; $('rest').classList.add
   msg(`Serie ${W.set}: parti quando vuoi`, 'ok'); say(`Via, serie ${NUM[W.set] || W.set}`, true); }
 function startRest() {
   const keep = S.stage === 'live'; resetSet(); W.set++; setRep();
-  if (keep) { S.stage = 'live'; S.pxm = plate.pxm; msg('Recupero', 'ok'); } S.resting = true;
+  if (keep) msg('Recupero', 'ok'); S.resting = true;
   let left = C.rest; const show = () => { $('restT').textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`; };
   $('restN').textContent = `Poi serie ${W.set} di ${C.sets} · ${C.reps} rip.`; $('rest').classList.remove('hidden'); show();
   restI = setInterval(() => { left--; show(); if (left === 30) say('Trenta secondi'); if (left === 10) say('Dieci secondi'); if (left <= 0) endRest(); }, 1000);
 }
 $('bSkip').onclick = () => endRest();
 $('file').onchange = e => { const f = e.target.files[0]; if (f) start('file', f); e.target.value = ''; };
-$('bReset').onclick = () => { S.stage = 'plate1'; msg('Tocca il centro del disco'); if (mode === 'file') vid.pause(); };
+$('bReset').onclick = () => { plate.reset(); S.stage = 'search'; msg('Cerco il disco… se sbaglia, tocca il disco giusto'); };
 $('bEnd').onclick = () => finish();
 vid.addEventListener('ended', () => { if (running && S && !S.done) finish(); });
 $('sAgain').onclick = () => { $('sum').classList.add('hidden');
   if (mode === 'cam' && W.set < C.sets) return startRest();
-  const keep = S.stage === 'live'; resetSet(); if (mode === 'cam' && keep) { S.stage = 'live'; S.pxm = plate.pxm; msg('Parti quando vuoi', 'ok'); }
+  const keep = S.stage === 'live'; resetSet(); if (mode === 'cam' && keep) msg('Parti quando vuoi', 'ok');
   if (mode === 'file') { vid.currentTime = 0; } };
 $('sHome').onclick = () => { clearInterval(restI); stop(); };
 $('sCopy').onclick = async () => { try { await navigator.clipboard.writeText(copyText()); $('sCopy').textContent = 'Copiato'; } catch { $('sCopy').textContent = 'Copia non riuscita'; } setTimeout(() => $('sCopy').textContent = 'Copia risultati', 1500); };
-window.__vbt = { start, get S() { return S; }, get W() { return W; }, said, plate, setPlate };
+window.__vbt = { start, get S() { return S; }, get W() { return W; }, said, plate };
 }
 </script>
 </body>
