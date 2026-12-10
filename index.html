@@ -210,7 +210,7 @@ const rpeWords = r => (r % 1 ? NUM[Math.floor(r)] + ' e mezzo' : NUM[r]);
 /* ---------- riconoscimento automatico del disco (trasformata di Hough sui bordi) ---------- */
 class Disc {
   constructor() { this.cv = document.createElement('canvas'); this.cx = this.cv.getContext('2d', { willReadFrequently: true }); this.reset(); }
-  reset() { this.state = 'search'; this.hyp = []; this.cands = []; this.lost = 0; this.ok = false; this.n = 0; this.tapAt = null; this.r = 0; }
+  reset() { this.sf = 0; this.st = 0; this.state = 'search'; this.hyp = []; this.cands = []; this.lost = 0; this.ok = false; this.n = 0; this.tapAt = null; this.r = 0; }
   prep(v) {
     const vw = v.videoWidth, vh = v.videoHeight, s = 270 / Math.min(vw, vh), w = Math.round(vw * s), h = Math.round(vh * s);
     if (w !== this.w || h !== this.h) { this.w = w; this.h = h; this.cv.width = w; this.cv.height = h; const N = w * h;
@@ -293,10 +293,10 @@ class Disc {
     return { x: X, y: Y, r: R, sc: Math.min(1, bs) };
   }
   // un passo per fotogramma; hint = punto (px video) vicino a cui dovrebbe stare il bilanciere (spalle/polsi)
-  update(v, dt, hint) {
+  update(v, dt, hint, shin) {
     this.prep(v); const m = Math.min(this.w, this.h), s = this.s;
     if (this.state === 'search') {
-      const C = this.find(Math.round(m * .06), Math.round(m * .34), null, 6).filter(c => c.sc > .38);
+      const C = this.find(Math.round(m * .06), Math.round(m * .34), null, 8).filter(c => c.sc > .3);
       this.cands = C.map(c => ({ x: c.x / s, y: c.y / s, r: c.r / s, sc: c.sc }));
       if (this.tapAt) {
         const [tx, ty] = this.tapAt; this.tapAt = null;
@@ -312,10 +312,14 @@ class Disc {
         if (h) { h.x = c.x; h.y = c.y; h.r = .7 * h.r + .3 * c.r; h.n++; h.sc = .7 * h.sc + .3 * c.sc; h.seen = true; h.miss = 0; }
         else this.hyp.push({ ...c, n: 1, miss: 0, seen: true });
       }
-      this.hyp = this.hyp.filter(h => h.seen || ++h.miss < 4);
+      this.hyp = this.hyp.filter(h => h.seen || ++h.miss < 8);
+      this.sf = (this.sf || 0) + 1; this.st = (this.st || 0) + dt;
       const ready = this.hyp.filter(h => h.n >= 5);
-      if (ready.length) {
-        const val = h => h.r * h.sc * (hint ? Math.exp(-Math.hypot(h.x - hint.x * s, h.y - hint.y * s) / (3 * h.r)) : 1);
+      if (ready.length && this.sf >= 12 && this.st >= .5) {          // osserva almeno mezzo secondo, poi scegli il migliore
+        const exp = shin ? .56 * shin * s : null;                     // disco da 45 cm ≈ lunghezza della tibia
+        const val = h => h.r * h.r * h.sc * Math.min(1, h.n / 10)
+          * (hint ? Math.exp(-Math.hypot(h.x - hint.x * s, h.y - hint.y * s) / (1.5 * h.r)) : 1)
+          * (exp && h.r < .8 * exp ? .05 : 1);                  // più piccolo della tibia: non è il disco del bilanciere (più grande sì: è più vicino alla camera)
         return this.lock(ready.sort((a, b) => val(b) - val(a))[0]);
       }
       return null;
@@ -481,9 +485,11 @@ function frame(t) {
   } else pose = S.lastPose;
   let bar = null; const dt = S.lt == null ? .033 : t - S.lt; S.lt = t;
   const hint = pose && pose.wrist && pose.wrist.v > .4 ? pose.wrist : pose ? pose.shoulder : null;
-  if (S.stage === 'search') plate.update(vid, dt, hint);
+  if (pose && pose.knee.v > .6 && pose.ankle.v > .6) { (S.shins ||= []).push(Math.hypot(pose.knee.x - pose.ankle.x, pose.knee.y - pose.ankle.y)); if (S.shins.length > 30) S.shins.shift(); }
+  const shin = S.shins && S.shins.length >= 5 ? [...S.shins].sort((a, b) => a - b)[S.shins.length >> 1] * C.disc / .45 : null;
+  if (S.stage === 'search') plate.update(vid, dt, hint, shin);
   else if (S.stage === 'live') {
-    bar = plate.update(vid, dt, hint);
+    bar = plate.update(vid, dt, hint, shin);
     if (plate.n < 90) S.pxm = 2 * plate.r / C.disc;
     if (bar) { if (S.lostMsg) { S.lostMsg = false; msg(S.resting ? 'Recupero' : 'Disco ritrovato', 'ok'); } if (!S.resting && !S.done) kin(t, bar, pose); }
     else if (!plate.ok && !S.lostMsg) { S.lostMsg = true; msg('Disco non visibile: rientra nell\'inquadratura', 'bad'); if (!S.resting) say('Disco non visibile', true); }
@@ -511,7 +517,7 @@ const kneeAng = p => { const a = [p.hip.x - p.knee.x, p.hip.y - p.knee.y], b = [
   return Math.acos(Math.max(-1, Math.min(1, (a[0] * b[0] + a[1] * b[1]) / (Math.hypot(...a) * Math.hypot(...b))))) * 180 / Math.PI; };
 
 function check(pose) {
-  const bad = S.stage === 'live' && S.st === 'top' && !S.resting && !S.done && pose && pose.vis < .5, now = performance.now();
+  const bad = S.stage === 'live' && S.st === 'top' && !S.resting && !S.done && pose && pose.vis < .25, now = performance.now();
   if (bad !== !!S.badNow) { S.badNow = bad; S.badT = now; }
   if (now - (S.badT || 0) < 1500) return;                       // cambia messaggio solo se dura 1,5 s
   if (bad && S.hint !== 'feet') { S.hint = 'feet'; msg('Inquadra anche ginocchia e piedi', 'bad'); }
