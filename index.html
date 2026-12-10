@@ -134,9 +134,14 @@ label.f input,label.f select{min-height:46px;border-radius:10px;border:1px solid
   <div id="rest" class="hidden"><div class="small">Recupero</div><div id="restT" class="anton">3:00</div><div id="restN" class="small"></div><button class="btn" id="bSkip" style="max-width:260px;margin:18px auto 0">Salta recupero</button></div>
   <div class="foot">
     <div id="msg">Caricamento del modello…</div>
-    <div class="row">
+    <div class="row" id="mainRow">
       <button class="btn sec" id="bReset">Cerca disco</button>
       <button class="btn" id="bEnd">Fine serie</button>
+    </div>
+    <div class="row hidden" id="rbar">
+      <button class="btn sec" id="rPlay" style="flex:0 0 60px" aria-label="Pausa">❚❚</button>
+      <input type="range" id="rSeek" min="0" max="1000" value="0" aria-label="Posizione nel video" style="flex:1;accent-color:var(--lime)">
+      <button class="btn sec" id="rSum" style="flex:0 0 118px">Riepilogo</button>
     </div>
   </div>
 </section>
@@ -198,7 +203,9 @@ let voice = null;
 function pickVoice() { const v = speechSynthesis.getVoices(); voice = v.find(x => /it[-_]IT/i.test(x.lang)) || v.find(x => /^it/i.test(x.lang)) || null; }
 if ('speechSynthesis' in window) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
 const said = [];
+let AN = { quiet: false, recs: [], replay: false };   // analisi video in due fasi
 function say(t, urgent) {
+  if (AN.quiet) return;
   said.push(t);
   if (!('speechSynthesis' in window)) return;
   if (urgent) speechSynthesis.cancel();
@@ -393,7 +400,7 @@ function resetSet() {
   $('chips').innerHTML = ''; setRep();
   if (plate.state === 'lock') { S.stage = 'live'; S.pxm = 2 * plate.r / C.disc; } else msg('Cerco il disco… tieni il telefono fermo, disco tutto inquadrato');
 }
-function msg(t, cls) { const m = $('msg'); m.textContent = t; m.className = cls || ''; }
+function msg(t, cls) { if (AN.quiet) return; const m = $('msg'); m.textContent = t; m.className = cls || ''; }
 function setRep() { $('repN').innerHTML = `${S.reps.length}<small>/${C.reps}</small>`; $('setL').textContent = mode === 'cam' ? `serie ${W.set} di ${C.sets}` : 'ripetizioni'; }
 
 const LM = {};
@@ -424,8 +431,9 @@ async function start(m, file) {
       await new Promise(r => vid.onloadeddata = r); vid.pause(); vid.currentTime = +(Q.get('t0') || 0); await new Promise(r => { vid.onseeked = r; setTimeout(r, 1500); });
     }
   } catch (e) { msg('Fotocamera non disponibile: serve il permesso e una pagina https.', 'bad'); return; }
-  loop.a = null; plate.reset(); W = { set: 1, done: [] }; resetSet(); running = true; fit(); loop();
-  if (m === 'file') vid.play();
+  loop.a = null; plate.reset(); W = { set: 1, done: [] }; AN = { quiet: false, recs: [], replay: false }; resetSet(); running = true; fit();
+  $('mainRow').classList.toggle('hidden', m === 'file'); $('rbar').classList.add('hidden');
+  if (m === 'file') analyze(); else loop();
 }
 function stop() {
   running = false; vid.pause(); vid.srcObject?.getTracks().forEach(t => t.stop()); vid.srcObject = null;
@@ -450,7 +458,7 @@ ov.addEventListener('pointerdown', e => {            // tocco = "il disco è que
 plate.onLock = () => {
   S.stage = 'live'; S.lt = null; S.pxm = 2 * plate.r / C.disc; S.top = null; S.still = 0; S.st = 'top';
   msg(S.resting ? 'Recupero · disco agganciato ✓' : mode === 'file' ? 'Disco agganciato ✓ Analizzo dall\'inizio' : 'Disco agganciato ✓ Parti quando vuoi', 'ok'); say('Disco agganciato', true);
-  if (mode === 'file' && !S.rewound && vid.currentTime > .3) { S.rewound = true; plate.lost = 5; S.hist = []; S.path = []; S.lt = null; vid.currentTime = 0; }
+  if (mode === 'file' && !S.rewound && vid.currentTime > .3) { S.rewound = true; plate.lost = 5; AN.restart = true; }
 };
 
 /* ---------- loop ---------- */
@@ -476,7 +484,7 @@ function frame(t) {
   if (MAP.s === 1 && ov.clientWidth) fit();
   let pose = null;
   S.fc = (S.fc || 0) + 1;
-  const every = poseMs > 120 ? 8 : poseMs > 45 ? 3 : poseMs > 25 ? 2 : 1;          // telefono lento: lo scheletro meno spesso, il disco sempre
+  const every = AN.quiet ? 1 : poseMs > 120 ? 8 : poseMs > 45 ? 3 : poseMs > 25 ? 2 : 1;          // telefono lento: lo scheletro meno spesso, il disco sempre
   if (landmarker && S.fc % every === 0) {
     const ts = Math.max(lastTs + 1, Math.round(performance.now()));
     lastTs = ts; const t0 = performance.now();
@@ -498,7 +506,9 @@ function frame(t) {
   if (pose) S.lastPose = pose;
   check(pose);
   draw(pose, bar);
-  if (mode === 'file' && vid.ended && !S.done) finish();
+  if (AN.quiet) { const cp = p => p && { x: p.x, y: p.y };
+    AN.recs.push({ t, stage: S.stage, bar, fa: S.fa ?? null, v: S.v || 0, p: { x: plate.x, y: plate.y, r: plate.r, lost: plate.lost },
+      pose: pose && { hip: cp(pose.hip), knee: cp(pose.knee), ankle: cp(pose.ankle) } }); }
 }
 function pick(L) {
   if (!L || !L.length) return null;
@@ -509,6 +519,7 @@ function pick(L) {
   let k = 0;
   if (ref && P.length > 1) { const d = P.map(p => { const h = hipOf(p); return Math.hypot(h.x - ref.x, h.y - ref.y); }); k = d.indexOf(Math.min(...d)); }
   const p = P[k], L1 = p[23].v + p[25].v + p[27].v, R1 = p[24].v + p[26].v + p[28].v, [hi, kn, an] = L1 >= R1 ? [23, 25, 27] : [24, 26, 28];
+  if (!(p[an].y > p[kn].y && p[kn].y > p[hi].y - .05 * H)) return null;    // caviglia sotto il ginocchio, ginocchio sotto l'anca: altrimenti è una stima sbagliata
   const sh = L1 >= R1 ? 11 : 12, wr = L1 >= R1 ? 15 : 16;
   return { hip: p[hi], knee: p[kn], ankle: p[an], shoulder: p[sh], wrist: p[wr], vis: Math.min(p[kn].v, p[an].v) };
 }
@@ -576,7 +587,7 @@ function repDone(t, h) {
   const rep = { n: S.reps.length + 1, mcv, peak: Math.max(c.peak, mcv), ecc: c.tb - c.t0, con: dur, rom: S.top - c.min, femur: c.femur, knee: c.knee };
   S.best = Math.max(S.best, mcv); rep.vl = (1 - mcv / S.best) * 100;
   rep.depthOk = C.depth > 90 || rep.femur == null ? null : rep.femur <= C.depth;
-  S.reps.push(rep); S.st = 'top'; S.still = 0; S.cur = null; setRep();
+  rep.tEnd = t; S.reps.push(rep); S.st = 'top'; S.still = 0; S.cur = null; setRep();
   const ch = document.createElement('div'); ch.className = 'chip' + (rep.depthOk === false ? ' b' : rep.vl >= C.vl ? ' w' : '');
   ch.textContent = `${rep.n}: ${mcv.toFixed(2)} m/s` + (rep.femur != null ? ` · ${rep.femur > 0 ? '+' : ''}${rep.femur.toFixed(0)}°` : ''); $('chips').appendChild(ch);
   let words = NUM[rep.n] || String(rep.n), cls = 'ok', text = `Rep ${rep.n}: ${mcv.toFixed(2)} m/s`;
@@ -585,6 +596,8 @@ function repDone(t, h) {
   else if (rep.vl >= C.vl + 10) { words += `. Calo del ${Math.round(rep.vl)} per cento, chiudi la serie`; cls = 'bad'; text += ` · calo ${Math.round(rep.vl)}%: chiudi`; }
   else if (rep.vl >= C.vl) { words += `. Calo ${Math.round(rep.vl)} per cento`; text += ` · calo ${Math.round(rep.vl)}%`; if (cls === 'ok') cls = ''; }
   else if (S.reps.length === C.reps - 1) words += '. Ultima';
+  rep.words = words; rep.text = text; rep.cls = cls;
+  if (AN.quiet) { ch.remove(); return; }
   msg(text, cls); say(words, true);
   if (S.reps.length >= C.reps) setTimeout(() => { if (!S.done) finish(); }, mode === 'cam' ? 2500 : 1200);
 }
@@ -604,7 +617,7 @@ function finish() {
   if (S.done) return; S.done = true; if (mode === 'file') vid.pause();
   const R = S.reps; $('sum').classList.remove('hidden'); const lastSet = mode !== 'cam' || W.set >= C.sets;
   $('sTitle').textContent = mode === 'cam' ? `Serie ${W.set} di ${C.sets}` + (lastSet ? ': fine!' : '') : (R.length >= C.reps ? 'Serie completata' : 'Serie chiusa');
-  $('sAgain').textContent = lastSet ? (mode === 'cam' ? 'Rifai una serie' : 'Rianalizza') : `Recupero e serie ${W.set + 1}`;
+  $('sAgain').textContent = mode === 'file' ? 'Guarda il video analizzato' : lastSet ? 'Rifai una serie' : `Recupero e serie ${W.set + 1}`;
   $('sumSub').textContent = `Back squat · ${C.load} kg · ${R.length} rip. su ${C.reps} · RPE obiettivo ${C.rpe}`;
   if (!R.length) { $('sRpe').textContent = '–'; $('sVl').textContent = '–'; $('sAdv').textContent = 'Nessuna ripetizione riconosciuta: controlla che il disco resti inquadrato.'; $('sTb').innerHTML = ''; return; }
   const last = R[R.length - 1], est = rpeOf(last.mcv), vl = Math.max(...R.map(r => r.vl));
@@ -638,24 +651,28 @@ function copyText() {
 
 /* ---------- disegno ---------- */
 function draw(pose, bar) {
+  drawCore({ stage: S.stage, cands: plate.cands, pose, bar, fa: S.fa ?? null, path: S.path, p: { x: plate.x, y: plate.y, r: plate.r, lost: plate.lost } });
+}
+function drawCore(D) {
+  const { pose, bar } = D;
   const W = ov.clientWidth, H = ov.clientHeight; g2.clearRect(0, 0, W, H); g2.lineCap = 'round';
-  if (S.stage === 'search') { g2.setLineDash([6, 6]); g2.strokeStyle = 'rgba(255,255,255,.75)'; g2.lineWidth = 2;
-    for (const c of plate.cands) { const [x, y] = toS(c.x, c.y); g2.beginPath(); g2.arc(x, y, c.r * MAP.s, 0, 7); g2.stroke(); } g2.setLineDash([]); }
+  if (D.stage === 'search') { g2.setLineDash([6, 6]); g2.strokeStyle = 'rgba(255,255,255,.75)'; g2.lineWidth = 2;
+    for (const c of D.cands) { const [x, y] = toS(c.x, c.y); g2.beginPath(); g2.arc(x, y, c.r * MAP.s, 0, 7); g2.stroke(); } g2.setLineDash([]); }
   if (pose) {
     const P = [pose.ankle, pose.knee, pose.hip].map(p => toS(p.x, p.y));
     g2.strokeStyle = '#c6f432'; g2.lineWidth = 5; g2.beginPath(); P.forEach((p, i) => i ? g2.lineTo(...p) : g2.moveTo(...p)); g2.stroke();
     if (bar) { g2.strokeStyle = 'rgba(255,255,255,.85)'; g2.lineWidth = 3; g2.beginPath(); g2.moveTo(...P[2]); g2.lineTo(...toS(bar.x, bar.y)); g2.stroke(); }
     for (const p of P) { g2.fillStyle = '#0e1116'; g2.strokeStyle = '#fff'; g2.lineWidth = 2.5; g2.beginPath(); g2.arc(p[0], p[1], 6, 0, 7); g2.fill(); g2.stroke(); }
-    const fa = S.fa ?? null, lbl = fa == null ? 'coscia ?' : `${fa > 0 ? '+' : ''}${fa.toFixed(0)}°`;
+    const fa = D.fa, lbl = fa == null ? 'coscia ?' : `${fa > 0 ? '+' : ''}${fa.toFixed(0)}°`;
     g2.font = '700 15px "DM Sans",sans-serif'; const tw = g2.measureText(lbl).width;
     g2.fillStyle = fa == null ? '#8a94a3' : fa <= C.depth || C.depth > 90 ? '#c6f432' : '#ffffff'; g2.beginPath(); g2.roundRect(P[2][0] + 12, P[2][1] - 14, tw + 14, 26, 7); g2.fill();
     g2.fillStyle = '#0e1116'; g2.fillText(lbl, P[2][0] + 19, P[2][1] + 4);
   }
-  if (S.stage === 'live') {
-    for (let i = 1; i < S.path.length; i++) { const a = S.path[i - 1], b = S.path[i];
+  if (D.stage === 'live') {
+    for (let i = 1; i < D.path.length; i++) { const a = D.path[i - 1], b = D.path[i];
       g2.strokeStyle = b.v > .05 ? '#c6f432' : '#3fd0e0'; g2.lineWidth = 4; g2.beginPath(); g2.moveTo(...toS(a.x, a.y)); g2.lineTo(...toS(b.x, b.y)); g2.stroke(); }
-    const [x, y] = toS(plate.x, plate.y);
-    g2.strokeStyle = plate.lost ? '#ffb020' : '#c6f432'; g2.lineWidth = 4; g2.beginPath(); g2.arc(x, y, plate.r * MAP.s, 0, 7); g2.stroke();
+    const [x, y] = toS(D.p.x, D.p.y);
+    g2.strokeStyle = D.p.lost ? '#ffb020' : '#c6f432'; g2.lineWidth = 4; g2.beginPath(); g2.arc(x, y, D.p.r * MAP.s, 0, 7); g2.stroke();
     g2.fillStyle = '#3fd0e0'; g2.beginPath(); g2.arc(x, y, 6, 0, 7); g2.fill();
   }
 }
@@ -681,12 +698,63 @@ $('bSkip').onclick = () => endRest();
 $('file').onchange = e => { const f = e.target.files[0]; if (f) start('file', f); e.target.value = ''; };
 $('bReset').onclick = () => { plate.reset(); S.stage = 'search'; msg('Cerco il disco… se sbaglia, tocca il disco giusto'); };
 $('bEnd').onclick = () => finish();
-vid.addEventListener('ended', () => { if (running && S && !S.done) finish(); });
+vid.addEventListener('ended', () => { if (AN.replay) { $('rPlay').textContent = '▶'; $('sum').classList.remove('hidden'); } else if (running && S && !S.done && mode !== 'file') finish(); });
 $('sAgain').onclick = () => { $('sum').classList.add('hidden');
+  if (mode === 'file') return startReplay();
   if (mode === 'cam' && W.set < C.sets) return startRest();
   const keep = S.stage === 'live'; resetSet(); if (mode === 'cam' && keep) msg('Parti quando vuoi', 'ok');
   if (mode === 'file') { vid.currentTime = 0; } };
-$('sHome').onclick = () => { clearInterval(restI); stop(); };
+$('sHome').onclick = () => { clearInterval(restI); AN.replay = false; AN.quiet = false; stop(); };
+/* ---------- video registrato: 1) analisi fotogramma per fotogramma  2) revisione a velocità normale ---------- */
+function seekTo(t) { return new Promise(res => { let ok = false; const done = () => { if (ok) return; ok = true; vid.removeEventListener('seeked', done); res(); };
+  vid.addEventListener('seeked', done); setTimeout(done, 1500); vid.currentTime = t; }); }
+async function analyze() {
+  AN.quiet = true; AN.recs = []; AN.restart = false; vid.pause();
+  const dur = vid.duration || 0, step = 1 / 30; let t = 0, k = 0;
+  const m = $('msg'); m.className = ''; m.textContent = 'Analisi in corso… 0%';
+  while (running && t < dur) {
+    await seekTo(t); if (!running) return;
+    frame(t);
+    if (AN.restart) { AN.restart = false; AN.recs = []; S.hist = []; S.path = []; S.lt = null; S.top = null; S.maxH = null; S.st = 'top'; t = 0; continue; }
+    t += step;
+    if (++k % 5 === 0) { m.textContent = `Analisi in corso… ${Math.min(99, Math.round(t / dur * 100))}%` + (S.stage === 'search' ? ' · cerco il disco' : ` · ${S.reps.length} rip.`);
+      await new Promise(r => setTimeout(r, 0)); }
+  }
+  AN.quiet = false; if (!running) return;
+  msg(S.reps.length ? `Analisi finita: ${S.reps.length} ripetizioni` : 'Nessuna ripetizione trovata', S.reps.length ? 'ok' : 'bad');
+  finish();
+}
+function recAt(t) { const R = AN.recs; let lo = 0, hi = R.length - 1; if (hi < 0) return null;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (R[mid].t <= t) lo = mid; else hi = mid - 1; } return [R[lo], lo]; }
+function startReplay() {
+  AN.replay = true; AN.spoken = 0; AN.shown = -1; $('chips').innerHTML = ''; $('rbar').classList.remove('hidden');
+  vid.playbackRate = 1; vid.currentTime = 0; vid.play().catch(() => {}); $('rPlay').textContent = '❚❚'; replayLoop();
+}
+function replayLoop() {
+  if (!AN.replay) return;
+  const cb = (n, meta) => { drawReplay(meta ? meta.mediaTime : vid.currentTime); replayLoop(); };
+  if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(cb); else requestAnimationFrame(() => cb());
+}
+function drawReplay(t) {
+  const hit = recAt(t); if (!hit) return; const [r, i] = hit;
+  const done = S.reps.filter(x => x.tEnd <= t + 1e-3), last = done[done.length - 1];
+  const from = last ? last.tEnd : 0, path = [];
+  for (let j = Math.max(0, i - 240); j <= i; j++) { const q = AN.recs[j]; if (q.t >= from - .5 && q.bar) path.push({ x: q.bar.x, y: q.bar.y, v: q.v }); }
+  drawCore({ stage: r.stage, cands: [], pose: r.pose, bar: r.bar, fa: r.fa, path, p: r.p });
+  $('repN').innerHTML = `${done.length}<small>/${C.reps}</small>`;
+  $('velN').innerHTML = `${Math.abs(r.v).toFixed(2)}<small> m/s</small>`; $('velN').style.color = r.v > .1 ? 'var(--lime)' : r.v < -.1 ? 'var(--cyan)' : 'var(--ink)';
+  if (done.length !== AN.shown) {
+    AN.shown = done.length;
+    $('chips').innerHTML = done.map(x => `<div class="chip${x.depthOk === false ? ' b' : x.vl >= C.vl ? ' w' : ''}">${x.n}: ${x.mcv.toFixed(2)} m/s${x.femur != null ? ` · ${x.femur > 0 ? '+' : ''}${x.femur.toFixed(0)}°` : ''}</div>`).join('');
+    if (last) msg(last.text, last.cls); else msg('Revisione del video analizzato', 'ok');
+    if (done.length > AN.spoken && !vid.paused) say(last.words, true);
+    AN.spoken = done.length;
+  }
+  if (vid.duration) $('rSeek').value = Math.round(t / vid.duration * 1000);
+}
+$('rPlay').onclick = () => { if (vid.paused) { if (vid.ended) vid.currentTime = 0; vid.play(); $('rPlay').textContent = '❚❚'; } else { vid.pause(); $('rPlay').textContent = '▶'; } };
+$('rSeek').oninput = e => { const t = e.target.value / 1000 * (vid.duration || 0); vid.currentTime = t; AN.spoken = S.reps.filter(x => x.tEnd <= t).length; drawReplay(t); };
+$('rSum').onclick = () => { vid.pause(); $('rPlay').textContent = '▶'; $('sum').classList.remove('hidden'); };
 $('sCopy').onclick = async () => { try { await navigator.clipboard.writeText(copyText()); $('sCopy').textContent = 'Copiato'; } catch { $('sCopy').textContent = 'Copia non riuscita'; } setTimeout(() => $('sCopy').textContent = 'Copia risultati', 1500); };
 window.__vbt = { start, get S() { return S; }, get W() { return W; }, said, plate };
 }
